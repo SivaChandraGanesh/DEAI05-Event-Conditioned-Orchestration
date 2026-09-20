@@ -1,0 +1,10 @@
+{
+    "pipeline_name": "ecommerce_analytics",
+    "required_datasets": [
+        "customers",
+        "products",
+        "orders",
+        "payments"
+    ],
+    "trigger_condition": "ALL"
+}

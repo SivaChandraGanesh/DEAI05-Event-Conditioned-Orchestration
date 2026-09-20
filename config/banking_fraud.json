@@ -1,0 +1,9 @@
+{
+    "pipeline_name": "banking_fraud",
+    "required_datasets": [
+        "customers",
+        "accounts",
+        "transactions"
+    ],
+    "trigger_condition": "ALL"
+}

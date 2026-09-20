@@ -1,0 +1,10 @@
+{
+    "pipeline_name": "healthcare_analytics",
+    "required_datasets": [
+        "patients",
+        "appointments",
+        "doctors",
+        "medical_records"
+    ],
+    "trigger_condition": "ALL"
+}

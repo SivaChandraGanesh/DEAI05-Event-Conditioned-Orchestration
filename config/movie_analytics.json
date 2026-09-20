@@ -1,0 +1,5 @@
+{
+  "pipeline_name": "movie_analytics",
+  "required_datasets": ["users", "watch_history", "ratings"],
+  "trigger_condition": "ALL"
+}
