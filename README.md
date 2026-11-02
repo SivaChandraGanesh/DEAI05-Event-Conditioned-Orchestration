@@ -1,453 +1,375 @@
-# Event-Conditioned Data Pipeline Trigger and Dependency Orchestration Framework
+# Event-Conditioned Data Pipeline Trigger and Dependency Orchestration Framework Using Python, Apache Kafka and Apache Airflow
 
-**B.Tech Capstone Project — Initial Prototype**
+**Capstone Project — Technical Architecture and Implementation Documentation**
 
-## 1. Project Purpose
+---
 
-Data pipelines often depend on multiple datasets that arrive or get updated at different, unpredictable times. This framework provides a **configuration-driven orchestration engine** that:
+## 1. Project Overview
 
-1. Receives dataset update events.
-2. Maintains the current state of each required dataset.
-3. Evaluates a configurable trigger condition against those dependency states.
-4. Decides whether the pipeline should remain **BLOCKED** or become **TRIGGERED**.
-5. Creates an idempotent logical pipeline run when triggered.
+In contemporary data platform architectures, analytical and machine learning pipelines frequently depend on multiple heterogeneous datasets arriving from disparate operational sources (relational database CDC, stream ingestion, batch third-party partner extracts). These upstream datasets arrive at different, unpredictable times, often with varying delivery cadences and out-of-order versions.
 
-A company configures **pipeline name**, **required dataset identities**, and **trigger condition**. The engine handles the rest:
+### The Problem with Traditional Polling-Based Orchestration
+Traditional workflow orchestrators (such as cron-scheduled Apache Airflow DAGs configured with `FileSensor` or `ExternalTaskSensor`, or database polling scripts) rely on **periodic polling**. These systems wake up at fixed intervals $\Delta t$ to inspect storage buckets, directories, or metadata tables. 
 
-```
-dataset event → state update → dependency evaluation → trigger decision → pipeline run
-```
+This introduces a fundamental architectural trade-off:
+- **Short Polling Intervals (e.g., $\Delta t = 5\text{s}$):** Reduce detection latency but result in idle resource waste, repeatedly consuming CPU cycles, database query budgets, and thread pools querying static, incomplete states.
+- **Long Polling Intervals (e.g., $\Delta t = 300\text{s}$):** Conserve compute resources but introduce substantial scheduling delays (averaging $\Delta t / 2$, often exceeding several minutes), delaying downstream time-critical analytics and reporting.
+- **Sensor Slot Starvation:** In shared orchestrator environments like Apache Airflow, long-running sensor tasks tie up worker execution slots, starving computational tasks and creating cascading workflow backlogs.
 
-## 2. Initial Prototype Scope
+### The Proposed Event-Conditioned Approach
+This project develops an **Event-Conditioned Data Pipeline Trigger and Dependency Orchestration Framework**. Instead of continuously polling storage layers, upstream producers emit atomic **dataset-arrival events** as soon as an update or partition becomes available. The orchestration framework:
+1. Ingests dataset events reactively.
+2. Updates and persists the readiness state of each dependency.
+3. Evaluates declarative, configurable dependency conditions over current state.
+4. Determines whether downstream pipelines must remain **BLOCKED** (with explicit, explainable missing dependency diagnoses) or transition to **TRIGGERED**.
+5. Derives a deterministic, content-free trigger key and creates an **idempotent logical run**, preventing duplicate execution under repeated event delivery or retries.
+6. Triggers downstream pipeline execution only when the required conditions are fully met.
 
-This prototype proves the **core mechanism only**:
+### Intended Benefits
+- **Elimination of Artificial Scheduling Delay:** Pipelines trigger promptly when the final required dependency arrives.
+- **Elimination of Idle Polling Waste:** Condition evaluation is purely event-driven, executing only upon genuine state transitions.
+- **Explainable Dependency Diagnostics:** When execution is blocked, the engine produces explicit lists of missing datasets.
+- **Guaranteed Idempotency:** Replays of identical dataset versions cannot trigger duplicate pipeline runs.
 
-| Capability | Status |
-|---|---|
-| Python orchestration engine | ✅ Implemented |
-| Deterministic in-process event simulator | ✅ Implemented |
-| JSON-file state persistence | ✅ Implemented |
-| CLI demonstration | ✅ Implemented |
-| `ALL` trigger condition | ✅ Implemented |
-| Idempotent run creation | ✅ Implemented |
-| Duplicate-event detection | ✅ Implemented |
-| Apache Kafka | ⏳ Deferred |
-| Apache Airflow | ⏳ Deferred |
-| PostgreSQL state store | ⏳ Deferred |
-| React dashboard | ⏳ Deferred |
-| Docker/Kubernetes | ⏳ Deferred |
+---
 
-## 3. Configuration-Driven Architecture
+## 2. Problem Statement and Objectives
 
-Pipeline configurations are defined in JSON files under `config/`. The engine reads these at startup and uses them to determine required datasets and trigger conditions. **No dataset identity is hard-coded in the engine logic.**
+### Problem Statement
+Modern data platforms lack a lightweight, reactive dependency orchestration layer capable of decoupling dataset readiness notification from workflow scheduling. Polling mechanisms introduce unacceptable latency-versus-compute trade-offs and sensor deadlocks, while hardcoded trigger scripts lack idempotency guarantees, explainable state diagnostics, and configuration-driven extensibility.
 
-We store pipeline configuration strictly in JSON (e.g. `config/movie_analytics.json` or `config/banking_fraud.json`).
+### Project Objectives
+1. **O1 — Declarative, Configuration-Driven Dependency Engine:** Create a generic orchestration engine that decouples pipeline dependencies from application source code using declarative JSON specifications.
+2. **O2 — Event-Conditioned Reactive Triggering & Baseline Evaluation:** Replace periodic polling with event-driven state transitions, validating semantic correctness against an independent oracle and benchmarking evaluation efficiency against polling baselines.
+3. **O3 — Flexible Dependency Condition Evaluation:** Support diverse dependency topologies, starting with full synchronization (`ALL`), with planned extensions for partial availability (`ANY`, `QUORUM`) and hierarchical Boolean logic.
+4. **O4 — End-to-End Idempotency & Duplicate Suppression:** Ensure reliable execution guarantees by suppressing duplicate arrival events and ensuring single logical run creation through deterministic trigger hashing.
+5. **O5 — Distributed Infrastructure Integration (Planned Architecture):** Scale the framework by integrating Apache Kafka for distributed messaging, PostgreSQL for durable transactional state, Apache Airflow for DAG execution, React for visibility, and Docker for reproducible containerization.
 
-```json
-{
-    "pipeline_name": "movie_analytics",
-    "required_datasets": [
-        "users",
-        "watch_history",
-        "ratings"
-    ],
-    "trigger_condition": "ALL"
-}
-```
+---
 
-The orchestration engine dynamically reads this configuration. This ensures that the identical orchestration engine logic can run different pipelines (e.g. a movie pipeline, a banking fraud pipeline) simply by pointing it to a different configuration. No movie-specific or banking-specific datasets are hard-coded in the Python source code.
+## 3. Proposed Complete System Architecture
 
-The condition engine is designed to be **generic and extensible** — the `ALL` evaluator does not reference specific dataset names. Future conditions (`ANY`, quorum, nested Boolean) will plug into the same interface.
-
-* **Generic & Config-Driven:** Required datasets and trigger conditions are defined in JSON, not hard-coded in Python.
-* **Separation of concerns:** Event ingestion, dependency tracking, condition evaluation, and trigger execution are strictly decoupled.
-* **Idempotency:** A deterministic logical run registry prevents duplicate triggers for the same configuration and dataset versions.
-
-## 4. Event → State → Condition → Decision Flow
+> [!IMPORTANT]
+> **PROPOSED COMPLETE ARCHITECTURE (Target Production Design)**  
+> The distributed components listed below represent the complete intended platform vision. In the current prototype milestone, these distributed systems are **not yet integrated**; they are modeled and verified using standard-library in-process simulators and local JSON persistence.
 
 ```
-┌──────────────────┐
-│  Dataset Event   │  (dataset_name, version, timestamp)
-└────────┬─────────┘
-         │
-         ▼
-┌──────────────────┐
-│  State Manager   │  Update dataset state: MISSING → READY
-│  (JSON files)    │  Detect duplicate events (same dataset + version)
-└────────┬─────────┘
-         │
-         ▼
-┌──────────────────┐
-│ Condition Engine │  Evaluate trigger condition against current states
-│  (ALL evaluator) │  Returns: TRIGGERED or BLOCKED + missing list
-└────────┬─────────┘
-         │
-         ▼
-┌──────────────────┐
-│ Trigger Adapter  │  If TRIGGERED → create one logical run (idempotent)
-│  (simulated)     │  If BLOCKED → log missing dependencies
-└──────────────────┘
+┌────────────────────────────────────────────────────────────────────────┐
+│                        DATA PRODUCERS                                  │
+│   (Relational CDC, Streaming Ingestion, Batch S3/GCS Uploads)           │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │  emits DatasetEvent (metadata)
+                                   ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│               APACHE KAFKA (Distributed Event Bus)                     │
+│   - Topic: dataset-events (partitioned by pipeline / dataset)          │
+│   - Provides durable buffering, at-least-once transport, & replay      │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │  consumed by
+                                   ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│             CORE ORCHESTRATION ENGINE (Python)                         │
+│   ┌────────────────────────────────────────────────────────────────┐   │
+│   │ 1. Event Ingestion & Metadata Validation                       │   │
+│   ├────────────────────────────────────────────────────────────────┤   │
+│   │ 2. Duplicate Event Detection (dataset_name, version)           │   │
+│   ├────────────────────────────────────────────────────────────────┤   │
+│   │ 3. State Management & Update (MISSING → READY)                 │   │
+│   ├────────────────────────────────────────────────────────────────┤   │
+│   │ 4. Pure Condition Engine (ALL / ANY / QUORUM / Boolean Tree)   │   │
+│   ├────────────────────────────────────────────────────────────────┤   │
+│   │ 5. Deterministic Trigger Key Generation (SHA-256)              │   │
+│   ├────────────────────────────────────────────────────────────────┤   │
+│   │ 6. Idempotent Logical Run Registry                             │   │
+│   └────────────────────────────────────────────────────────────────┘   │
+└───────────────────┬───────────────────────────────┬────────────────────┘
+                    │ Read/Write                     │ Dispatches Trigger
+                    ▼                                ▼
+┌───────────────────────────────┐  ┌─────────────────────────────────────┐
+│  POSTGRESQL (State Store)     │  │  APACHE AIRFLOW (Execution Engine)  │
+│  - dataset_states table       │  │  - TriggerDagRunOperator / REST API │
+│  - logical_runs registry      │  │  - Executes downstream DAG tasks    │
+│  - ACID transactional locking │  │  - Zero sensor tasks required       │
+└───────────────┬───────────────┘  └─────────────────────────────────────┘
+                │
+                │ Telemetry & State API
+                ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│                 REACT MONITORING DASHBOARD (UI)                        │
+│   - Visualizes dependency DAGs & dataset readiness states              │
+│   - Real-time BLOCKED explanations & missing dependency alerts         │
+│   - Logical run audit log & trigger history                            │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
-## 5. Movie Analytics Example
+### Component Responsibilities in the Proposed Architecture:
+- **Python (Core Engine):** Implements configuration validation, state machines, rule-based dependency evaluators, and cryptographic trigger-key derivation.
+- **Apache Kafka:** Serves as the distributed event transport bus, ingesting producer notifications across partitioned topics and providing fault-tolerant replay buffers.
+- **PostgreSQL:** Replaces local file storage with durable relational persistence, providing ACID transaction boundaries and row-level locks for concurrent worker safety.
+- **Apache Airflow:** Executes downstream data processing tasks via the Airflow REST API (`/api/v1/dags/{dag_id}/dagRuns`), removing all sensor tasks.
+- **React:** Provides an interactive web dashboard for data platform operators to monitor dataset readiness, diagnose blocked pipelines, and view run histories.
+- **Docker / Docker Compose:** Packages the engine, Kafka brokers, PostgreSQL instance, Airflow webserver/scheduler, and React frontend into reproducible multi-container environments.
 
-**Pipeline:** `movie_analytics`
-**Required datasets:** `users`, `watch_history`, `ratings`
-**Condition:** `ALL` (every dataset must be READY)
+---
 
-### Demonstration Walkthrough
+## 4. Current Implementation Status
 
-**Step 1 — `users` arrives:**
-```
-users        = READY
-watch_history = MISSING
-ratings      = MISSING
-→ BLOCKED: watch_history, ratings are missing
-```
+The current repository contains a **fully functional, verified Python prototype** written strictly with the Python standard library. It implements the entire end-to-end decision and state flow locally.
 
-**Step 2 — `watch_history` arrives:**
+### Verified Architecture & Flow:
 ```
-users        = READY
-watch_history = READY
-ratings      = MISSING
-→ BLOCKED: ratings is missing
-```
-
-**Step 3 — `ratings` arrives:**
-```
-users        = READY
-watch_history = READY
-ratings      = READY
-→ ALL condition = TRUE
-→ TRIGGERED
-→ Logical run ID created (e.g., run-a1b2c3d4)
-```
-
-**Step 4 — Replay the same `ratings` event (same version):**
-```
-→ Duplicate event detected
-→ Ignored — no state change, no new run created
+make_event(name, ver) ──► Orchestrator.process()
+                                │
+                                ├─► 1. _validate_dataset()      (rejects unknown datasets)
+                                ├─► 2. _is_duplicate_event()    (detects replayed versions)
+                                ├─► 3. _mark_ready()            (updates DatasetState)
+                                ├─► 4. save_state()             (persists state to disk)
+                                ├─► 5. evaluate_condition()     (pure ALL evaluation)
+                                │        │
+                                │        ├─► BLOCKED: returns missing datasets
+                                │        └─► TRIGGERED:
+                                │                 │
+                                │                 ├─► build_trigger_key() (SHA-256)
+                                │                 ├─► run_registry.find_run() (idempotency)
+                                │                 └─► trigger_pipeline() (simulated stub)
+                                ▼
+                         ProcessResult
 ```
 
-## 6. Duplicate-Event and Idempotency Behavior
+### Module Responsibilities:
 
-- Each event carries a **dataset name** and a **version identifier**.
-- The state manager tracks the last-seen version for each dataset.
-- If an incoming event matches the already-recorded version for that dataset, it is **silently ignored**.
-- Once a pipeline transitions to TRIGGERED and a logical run is created, **the same trigger condition evaluation will not produce a second run** for the same set of dependency versions.
+| Directory / Package | Module | Implemented Responsibilities |
+|---|---|---|
+| `src/models/` | [dataset_event.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/dataset_event.py) | Immutable frozen dataclass `DatasetEvent(dataset_name, version, timestamp)`. Validates non-empty fields. |
+| `src/models/` | [dataset_state.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/dataset_state.py) | Mutable dataclass `DatasetState` tracking `status` (`STATUS_MISSING` / `STATUS_READY`), `version`, and `last_updated`. Includes dict serialization helpers. |
+| `src/models/` | [pipeline_config.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/pipeline_config.py) | Immutable dataclass `PipelineConfig(pipeline_name, required_datasets, trigger_condition)`. |
+| `src/models/` | [pipeline_decision.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/pipeline_decision.py) | Immutable dataclass `PipelineDecision(pipeline_name, verdict, missing_datasets, evaluated_at)` with `VERDICT_TRIGGERED` and `VERDICT_BLOCKED`. |
+| `src/models/` | [logical_run.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/logical_run.py) | Immutable dataclass `LogicalRun(run_id, pipeline_name, triggered_at, trigger_versions)`. |
+| `src/models/` | [process_result.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/models/process_result.py) | Dataclass `ProcessResult` unifying event outcomes (`DUPLICATE_EVENT`, `BLOCKED`, `TRIGGERED`). |
+| `src/engine/` | [config_loader.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/config_loader.py) | Loads and validates JSON configurations; enforces schema integrity (non-empty names, non-empty dataset arrays, recognized conditions). |
+| `src/engine/` | [condition_engine.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/condition_engine.py) | Pure function `evaluate_condition()` executing rule-based condition logic. Extensible `_EVALUATORS` registry. |
+| `src/engine/` | [state_store.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/state_store.py) | Manages state persistence to `state/<pipeline>_state.json`. Ensures all required datasets are initialized as `MISSING`. |
+| `src/engine/` | [run_registry.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/run_registry.py) | Generates deterministic SHA-256 trigger keys over sorted `dataset=version` pairs; prevents duplicate run creation across restarts. |
+| `src/engine/` | [orchestrator.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/orchestrator.py) | Central orchestrator coordinating validation, deduplication, state updates, evaluation, run creation, and trigger invocation. |
+| `src/adapters/` | [event_simulator.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/adapters/event_simulator.py) | In-process event factory `make_event(name, version)` with optional deterministic clock injection for testing. |
+| `src/adapters/` | [pipeline_trigger.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/adapters/pipeline_trigger.py) | Deterministic simulated adapter returning `"SIMULATED_PIPELINE_TRIGGER"`. |
+| `src/baselines/` | [oracle.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/baselines/oracle.py) | Independent ground-truth correctness oracle evaluating expected readiness without shared state. |
+| `src/baselines/` | [polling_baseline.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/baselines/polling_baseline.py) | Discrete-event polling simulator modeling periodic sensors across swept intervals ($5\text{s}$ to $300\text{s}$). |
+| `src/baselines/` | [benchmark_runner.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/baselines/benchmark_runner.py) | Statistical evaluation harness measuring correctness (KPI-1), duplicate rates (KPI-2), latency (KPI-3), and diagnosis time (KPI-4). |
 
-**Important:** Deduplication is based on event metadata (dataset name + version), **not** on file content inspection. The engine does not read, hash, or analyze CSV contents.
+---
 
-## 7. What Is Implemented Now
+## 5. Dependency Condition Support
 
-- Project directory structure with clear separation of concerns.
-- Pipeline configuration schema (`config/`).
-- Placeholder structure for engine, adapters, and models (`src/`).
-- Sample dataset CSV files (`datasets/`) as arrival artifacts only.
-- Runtime state directory (`state/`) for JSON persistence.
-- This README documenting scope and architecture.
+The framework condition interface is designed to support arbitrary dependency logic. The current implementation status across condition types is as follows:
 
-## 8. What Is Intentionally Deferred
+| Condition Type | Status | Semantics & Implementation Behavior |
+|---|:---:|---|
+| **`ALL`** | **Fully Implemented** | Evaluates to `TRIGGERED` if and only if **every** dataset declared in `PipelineConfig.required_datasets` is present in state with `status == STATUS_READY`. Returns `BLOCKED` with an explicit tuple of missing datasets if any are not ready. Implemented in [condition_engine.py:38-66](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/engine/condition_engine.py#L38-L66). |
+| **`ANY`** | **Not Implemented Yet** | Planned for Objective O3. Will trigger downstream processing when at least one required dataset becomes `READY`. Raising `UnsupportedConditionError` in current prototype. |
+| **`QUORUM`** | **Not Implemented Yet** | Planned for Objective O3. Will trigger when a threshold $M$ of $N$ dependencies are `READY` (e.g., 3 of 5 feature tables ready). |
+| **Nested Boolean** | **Not Implemented Yet** | Planned for future milestone. Will evaluate arbitrary hierarchical expressions (e.g., `(A AND B) OR (C AND D)`). |
 
-The following are **planned for later objectives** and are deliberately excluded from this initial prototype:
+---
 
-| Feature | Reason for Deferral |
-|---|---|
-| `ANY` / quorum / nested Boolean conditions | Only `ALL` needed to prove core mechanism |
-| Apache Kafka event bus | Simulated with deterministic in-process events first |
-| Apache Airflow integration | Simulated with a stub trigger adapter first |
-| PostgreSQL state persistence | JSON files sufficient for prototype |
-| React monitoring dashboard | CLI demonstration sufficient for prototype |
-| Docker / Docker Compose | Local execution sufficient for prototype |
-| Kubernetes deployment | Not needed until production readiness |
-| Dependency visualization | Not needed to prove core mechanism |
-| Dry-run / replay / reconciliation | Future robustness features |
-| Lineage tracking | Future observability feature |
-| Fault injection testing | Future reliability feature |
-| Authentication / authorization | Not applicable to local prototype |
-| Cloud deployment | Local-first development |
+## 6. Benchmark and Evaluation
 
-## Project Structure
+The repository includes a comprehensive verification and benchmarking harness comparing event-driven orchestration against periodic polling reference baselines.
+
+### Automated Test Suite Verification
+The complete test suite runs via standard Python tooling:
+```powershell
+python -m pytest -v
+```
+**Verified Results (November 2026):**
+- **Executable Test Files:** **9** (excluding `tests/__init__.py`)
+- **Top-Level Tests Passed:** **199**
+- **Parametric Subtests Passed:** **42** (across `test_condition_engine.py` and `test_oracle.py`)
+- **Failures:** **0**
+- **Skipped:** **0**
+- **Warnings:** **0**
+- **Execution Time:** ~1.70 seconds
+
+### Benchmark Findings Summary (from 30-Trial Workload Sweep)
+
+Under identical deterministic workloads comparing event-driven dispatch to periodic polling across swept intervals ($\Delta t \in \{5\text{s}, 15\text{s}, 30\text{s}, 60\text{s}, 300\text{s}\}$):
+- **KPI-1 (Trigger Correctness):** Both approaches achieved **100.0% semantic agreement** against the independent correctness oracle ([src/baselines/oracle.py](file:///c:/Users/manna/Downloads/DEAI05-Prototype/src/baselines/oracle.py)), producing 0 false triggers and 0 false blocks.
+- **KPI-2 (Duplicate Suppression):** Both approaches achieved a **0.0% duplicate run rate** across all trials under replayed duplicate events, verifying metadata-level deduplication.
+- **Condition Evaluation Count:**
+  - Event-driven orchestration required exactly **120 evaluations** across 30 trials (1 evaluation per event arrival).
+  - The 5-second polling baseline required **361 evaluations** for the same event trace.
+  - This demonstrates a **66.8% reduction in condition evaluations** by eliminating idle evaluation loops.
+- **Simulated Event-to-Run Latency (KPI-3):**
+  - Event-driven triggering exhibited **0.00s simulated latency** across all percentiles ($p50, p95, p99$), firing immediately when final dependencies were met.
+  - Polling latency scaled directly with the polling interval ($p50 = 2.65\text{s}$ at $\Delta t = 5\text{s}$; $p50 = 249.36\text{s}$ at $\Delta t = 300\text{s}$).
+
+### Critical Benchmark Limitations & Methodological Disclaimers
+1. **Simulated vs. Real-World Latency:** Latency metrics are calculated within a **discrete-event mathematical simulation** based on synthetic event timestamp offsets. They **do not represent real-world network, broker, or container latency**.
+2. **Harness Storage Asymmetry:** In the current harness, `EventDrivenBaseline` writes state and run files to disk via the real orchestrator, whereas `PollingBaseline` operates purely in an in-memory dictionary. Because of this asymmetry, physical wall-clock execution times (~5.5ms for event-driven vs. ~0.16ms for polling) and hardware CPU measurements cannot be fairly compared.
+3. **No Hardware Resource Claims:** The project claims efficiency gains strictly in terms of **algorithmic evaluation count reduction**, not physical CPU or RAM reductions on the local host.
+4. **Single-Node Execution:** The 0.0% duplicate-run rate was verified under sequential in-process execution and does not claim concurrent multi-worker idempotency.
+
+---
+
+## 7. Known Limitations
+
+The current prototype is designed to prove the core orchestration mechanism. The following limitations are explicitly recognized:
+
+1. **Non-Atomic File Persistence:** State persistence in `state_store.py` and `run_registry.py` is implemented via `Path.write_text()`. It overwrites existing files in place without atomic temporary-file renaming (`os.replace`) or `fsync()`. An unhandled crash during write could result in a corrupted JSON file.
+2. **No Concurrency Protection:** The prototype does not implement multi-process file locking (e.g. `fcntl` or `msvcrt`) or database transactions. Concurrent orchestrator processes accessing the same state directory would face race conditions.
+3. **Lack of Version Monotonicity:** Dataset versions are treated as opaque strings (`"v1"`, `"v2"`). If an older version arrives after a newer version (e.g. `v2` followed by `v1`), the engine does not reject the older version and will overwrite the state version to `v1` (though the SHA-256 run registry prevents duplicate runs for previously triggered sets).
+4. **No Version Freshness / TTL:** Event timestamps are recorded as informational metadata; there is no automatic expiration or time-to-live (TTL) for ready states.
+5. **Simulated Adapters:** Ingestion is performed via in-memory simulation (`make_event`), and pipeline execution is stubbed (`"SIMULATED_PIPELINE_TRIGGER"`).
+6. **No Distributed Infrastructure:** Apache Kafka, PostgreSQL, Apache Airflow, React, and Docker are **not yet integrated**.
+7. **CLI-Only Interface:** System monitoring is currently available solely via terminal stdout printouts.
+
+---
+
+## 8. Installation and Execution
+
+The prototype requires only standard Python with no mandatory external runtime dependencies.
+
+### Environment Requirements
+- **Python:** Version 3.10 or 3.11 recommended (tested on CPython 3.11.9).
+- **Operating System:** Windows, macOS, or Linux.
+
+### Setup Instructions (Windows PowerShell)
+
+1. **Clone or Navigate to the Repository:**
+   ```powershell
+   cd c:\Users\manna\Downloads\DEAI05-Prototype
+   ```
+
+2. **(Optional) Create and Activate a Virtual Environment:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+
+3. **Install Testing Tools:**
+   The core engine uses standard library modules only. To execute the automated test suite, install `pytest`:
+   ```powershell
+   python -m pip install pytest
+   ```
+
+### Running the CLI Demonstration
+The framework includes a generic, configuration-driven demonstration script:
+```powershell
+# Run with the default Movie Analytics configuration:
+python demo.py --config config/movie_analytics.json
+
+# Run with the Banking Fraud configuration:
+python demo.py --config config/banking_fraud.json
+
+# Run with the Healthcare Analytics configuration:
+python demo.py --config config/healthcare.json
+
+# Run with the E-Commerce configuration:
+python demo.py --config config/ecommerence.json
+```
+
+**What the Demonstration Displays:**
+- Step-by-step dataset arrivals and readiness state transitions.
+- Explicit `BLOCKED` verdicts showing exact missing dependencies.
+- Final dependency satisfaction triggering a logical run with a unique `run_id`.
+- Duplicate event rejection demonstrating state preservation and suppression of spurious runs.
+- Subsequent dataset version advancement triggering a distinct, idempotent logical run.
+
+### Running the Automated Test Suite
+Execute all 199 unit, integration, and benchmark tests:
+```powershell
+python -m pytest -v
+```
+
+---
+
+## 9. Repository Structure
 
 ```
 DEAI05-Prototype/
-├── README.md
-├── config/
-│   └── movie_analytics.json        # Pipeline configuration
-├── datasets/
-│   ├── users.csv                   # Sample dataset artifact
-│   ├── watch_history.csv           # Sample dataset artifact
-│   └── ratings.csv                 # Sample dataset artifact
-├── src/
+├── .gitignore                      # Exclusion rules for caches, venvs, and runtime state
+├── README.md                       # Comprehensive architecture and progress documentation
+├── demo.py                         # Generic, configuration-driven CLI demonstration
+├── config/                         # Pipeline configuration definitions (JSON)
+│   ├── banking_fraud.json          # Fraud detection pipeline configuration
+│   ├── ecommerence.json            # E-commerce pipeline configuration
+│   ├── healthcare.json             # Healthcare analytics pipeline configuration
+│   └── movie_analytics.json        # Movie analytics reference pipeline configuration
+├── datasets/                       # Sample CSV files (arrival artifacts; never opened or hashed)
+│   ├── ratings.csv
+│   ├── users.csv
+│   └── watch_history.csv
+├── reports/                        # Milestone evaluation reports and benchmark data
+│   ├── ADR-001-event-driven-vs-polling.md # Architecture decision record for event-driven engine
+│   ├── benchmark_results.json      # Raw statistical trial data across swept intervals
+│   ├── failure_log.md              # Log of verified negative tests and out-of-scope gaps
+│   ├── o2_tradeoff_report.md       # Empirical trade-off and KPI analysis report
+│   ├── resource_envelope.json      # Host hardware and OS inspection profile
+│   └── resource_envelope.md        # Reference hardware baseline specifications
+├── src/                            # Production source code
 │   ├── __init__.py
-│   ├── engine/
+│   ├── adapters/                   # Event generation and trigger interfaces
 │   │   ├── __init__.py
-│   │   ├── config_loader.py        # JSON config → PipelineConfig
-│   │   └── state_store.py          # initialize / load / save dataset states
-│   ├── adapters/
-│   │   └── __init__.py             # (event simulator & trigger adapter — next step)
-│   └── models/
+│   │   ├── event_simulator.py      # Deterministic in-process event factory (make_event)
+│   │   └── pipeline_trigger.py     # Stub adapter simulating downstream Airflow triggers
+│   ├── baselines/                  # Evaluation baselines and statistical test harness
+│   │   ├── __init__.py
+│   │   ├── benchmark_runner.py     # Multi-trial statistical performance and resource runner
+│   │   ├── oracle.py               # Independent ground-truth correctness oracle
+│   │   └── polling_baseline.py     # Periodic polling reference simulator
+│   ├── engine/                     # Core orchestration engine
+│   │   ├── __init__.py
+│   │   ├── condition_engine.py     # Pure condition evaluation logic (ALL evaluator)
+│   │   ├── config_loader.py        # Schema validation and JSON configuration loader
+│   │   ├── orchestrator.py         # End-to-end event processing coordinator
+│   │   ├── run_registry.py         # SHA-256 trigger-key derivation and logical run store
+│   │   └── state_store.py          # Local JSON dataset state persistence manager
+│   └── models/                     # Immutable data contracts and models
 │       ├── __init__.py             # Public re-exports
-│       ├── pipeline_config.py      # PipelineConfig dataclass
 │       ├── dataset_event.py        # DatasetEvent dataclass
-│       ├── dataset_state.py        # DatasetState + STATUS_* sentinels
-│       ├── pipeline_decision.py    # PipelineDecision + VERDICT_* sentinels
-│       └── logical_run.py          # LogicalRun dataclass
-├── tests/
-│   ├── __init__.py
-│   ├── test_config_loader.py       # 18 tests: config loading & validation
-│   └── test_state_store.py         # 19 tests: state persistence & DatasetState
-└── state/                          # Runtime JSON state (gitignored)
-    └── .gitkeep
+│       ├── dataset_state.py        # DatasetState dataclass & readiness status constants
+│       ├── logical_run.py          # LogicalRun dataclass
+│       ├── pipeline_config.py      # PipelineConfig dataclass
+│       ├── pipeline_decision.py    # PipelineDecision dataclass & verdict constants
+│       └── process_result.py       # ProcessResult envelope
+├── state/                          # Local JSON state directory (runtime files gitignored)
+│   └── .gitkeep
+└── tests/                          # Automated test suite (199 tests, 42 subtests)
+    ├── __init__.py
+    ├── test_benchmark.py           # Benchmark harness and statistical distribution tests
+    ├── test_condition_engine.py    # Pure ALL-condition engine unit tests
+    ├── test_config_loader.py       # Configuration loading and schema validation tests
+    ├── test_event_simulator.py     # Event adapter and clock injection tests
+    ├── test_oracle.py              # Independent correctness oracle verification tests
+    ├── test_orchestrator.py        # End-to-end event flow, duplicate, and trigger tests
+    ├── test_polling_baseline.py    # Comparative polling baseline and boundary timing tests
+    ├── test_run_registry.py        # Trigger-key derivation and run registry tests
+    └── test_state_store.py         # State store persistence and recovery tests
 ```
 
 ---
 
-## Step 2 — Configuration & Data-Model Foundation *(implemented)*
+## 10. Future Development Roadmap
 
-This step made the prototype configuration-driven and established all core data structures.
+The project is structured around progressive milestones moving from the verified prototype to a distributed, production-grade orchestration platform:
 
-### What was added
+### Phase 1: Robust Local Core (Immediate Next Steps)
+- Implement atomic file writes using temporary file creation and `os.replace()` in `state_store.py` and `run_registry.py`.
+- Add file-level locking (`msvcrt` on Windows / `fcntl` on POSIX) to protect local JSON files against concurrent process corruption.
+- Implement version history tracking and reject out-of-order older versions.
 
-| File | Purpose |
-|---|---|
-| `src/models/pipeline_config.py` | Immutable `PipelineConfig` dataclass (name, required datasets, condition) |
-| `src/models/dataset_event.py` | Immutable `DatasetEvent` dataclass (name, version, timestamp) |
-| `src/models/dataset_state.py` | Mutable `DatasetState` dataclass with `STATUS_MISSING`/`STATUS_READY` sentinels and JSON round-trip helpers |
-| `src/models/pipeline_decision.py` | Immutable `PipelineDecision` dataclass with `VERDICT_TRIGGERED`/`VERDICT_BLOCKED` sentinels |
-| `src/models/logical_run.py` | Immutable `LogicalRun` dataclass for idempotency records |
-| `src/engine/config_loader.py` | Reads & validates a pipeline JSON file; returns `PipelineConfig`; raises `ConfigurationError` with clear messages |
-| `src/engine/state_store.py` | `initialize_state` / `load_state` / `save_state` against `state/<pipeline>_state.json`; all required datasets always represented |
-| `tests/test_config_loader.py` | 18 unit tests covering happy-path, all error cases, whitespace handling, and the real `movie_analytics.json` |
-| `tests/test_state_store.py` | 19 unit tests covering round-trip persistence, missing-file handling, config expansion, and the Movie Analytics scenario |
+### Phase 2: Extended Condition Logic (Objective O3)
+- Implement the `ANY` condition evaluator (triggering when $\ge 1$ required dependency is ready).
+- Implement the `QUORUM` condition evaluator (triggering when $M$ of $N$ dependencies are ready).
+- Design and evaluate hierarchical Boolean condition trees (e.g., `(A AND B) OR (C AND D)`).
 
-### Test result
+### Phase 3: Distributed State & Messaging (Objective O4 & O5)
+- Replace `src/engine/state_store.py` with a **PostgreSQL** storage layer using SQLAlchemy or asyncpg, utilizing table constraints and row locks.
+- Replace `src/adapters/event_simulator.py` with an **Apache Kafka** consumer group listening on partitioned dataset-event topics.
+- Implement at-least-once message acknowledgment paired with database transaction commits.
 
-```
-Ran 37 tests in 0.217s
-OK
-```
-
-### Key design decisions
-
-- **Standard library only** — `json`, `pathlib`, `dataclasses`, `datetime`, `unittest`, `tempfile`.
-
----
-
-## Step 3 — ALL-Condition Evaluation Engine *(implemented)*
-
-### What was added
-
-| File | Purpose |
-|---|---|
-| `src/engine/condition_engine.py` | Pure `evaluate_condition()` function + `_EVALUATORS` registry + `UnsupportedConditionError` |
-| `tests/test_condition_engine.py` | 24 tests across 5 test classes |
-
-### How the algorithm works
-
-1. **Look up the evaluator** for the configured condition type (`"ALL"`) in the `_EVALUATORS` registry. Raise `UnsupportedConditionError` immediately if the condition is unknown.
-2. **Iterate the required datasets** declared in `PipelineConfig` (not in states, not hard-coded). For each one, check whether a `DatasetState` with `status == READY` exists. A dataset absent from the state dict is treated as `MISSING`.
-3. Collect every dataset that is **not** READY into a `missing` list.
-4. If `missing` is non-empty → return `PipelineDecision(verdict=BLOCKED, missing_datasets=tuple(missing), …)`.
-5. If `missing` is empty → return `PipelineDecision(verdict=TRIGGERED, missing_datasets=(), …)`.
-6. Extra datasets in the state dict (not in the config) are **silently ignored**.
-7. The function is **pure** — it reads nothing from disk and writes nothing. No side effects.
-
-### Test result
-
-```
-Ran 61 tests in 0.239s
-OK
-```
-
-### Movie Analytics example (users + watch_history + ratings, condition=ALL)
-
-| Event received | users | watch_history | ratings | Decision |
-|---|---|---|---|---|
-| `users` arrives | READY | MISSING | MISSING | **BLOCKED** — `watch_history, ratings` missing |
-| `watch_history` arrives | READY | READY | MISSING | **BLOCKED** — `ratings` missing |
-| `ratings` arrives | READY | READY | READY | **TRIGGERED** — all READY |
-| Same states re-evaluated | READY | READY | READY | **TRIGGERED** — evaluation is pure/idempotent |
-
----
-
-## Step 4 — Event Simulator, Orchestrator & Demo *(implemented)*
-
-### What was added
-
-| File | Purpose |
-|---|---|
-| `src/adapters/event_simulator.py` | `make_event(name, version)` — deterministic in-process event factory; no Kafka, no file watching |
-| `src/engine/orchestrator.py` | `Orchestrator.process(event)` — wires event validation → state update → persist → condition evaluation |
-| `tests/test_orchestrator.py` | 27 tests across 6 test classes covering the full event→decision flow |
-| `demo.py` | Self-contained CLI demonstration of the three-step Movie Analytics scenario |
-
-### Event → state → condition flow
-
-```
-make_event("ratings", "v1")
-      │
-      ▼
-Orchestrator.process(event)
-  ├─ 1. _validate_dataset()   — reject if not in PipelineConfig.required_datasets
-  ├─ 2. _mark_ready()         — update in-memory DatasetState to READY + version
-  ├─ 3. save_state()          — persist all states to state/movie_analytics_state.json
-  └─ 4. evaluate_condition()  — run ALL evaluator → PipelineDecision
-             │
-             ├─ BLOCKED  → missing_datasets = ("ratings",)  [example]
-             └─ TRIGGERED → missing_datasets = ()
-```
-
-### Demo output (excerpt)
-
-```
-Step 1  EVENT: users  version=v1
-  STATE:  users=READY  watch_history=MISSING  ratings=MISSING
-  DECISION: BLOCKED — waiting for [ratings, watch_history]
-
-Step 2  EVENT: watch_history  version=v1
-  STATE:  users=READY  watch_history=READY  ratings=MISSING
-  DECISION: BLOCKED — waiting for [ratings]
-
-Step 3  EVENT: ratings  version=v1
-  STATE:  users=READY  watch_history=READY  ratings=READY
-  DECISION: TRIGGERED
-```
-
-### Test result
-
-```
-Ran 88 tests in 0.278s
-OK
-```
-*(61 existing + 27 new — zero regressions)*
-
----
-
-## Step 5 — Duplicate-Event Handling & Idempotent Run Creation *(implemented)*
-
-### What was added
-
-| File | Action |
-|---|---|
-| `src/engine/run_registry.py` | `RunRegistry` + `build_trigger_key()` — deterministic SHA-256 trigger key + persistent LogicalRun store |
-| `src/models/process_result.py` | `ProcessResult` — unified result envelope: `DUPLICATE_EVENT` / `BLOCKED` / `TRIGGERED` |
-| `src/engine/orchestrator.py` | Updated — full 6-step flow with duplicate detection and idempotency check |
-| `tests/test_orchestrator.py` | Updated — all old tests adapted + new A–H idempotency / duplicate tests |
-| `tests/test_run_registry.py` | New — 26 unit tests for trigger-key derivation and run registry |
-| `demo.py` | Updated — 5-step demo including duplicate and new-version steps |
-
-### Duplicate-event handling
-
-A duplicate event is identified by the pair `(dataset_name, version)`.
-
-```
-ratings v1  → first arrival  → state updated → condition evaluated
-ratings v1  → replay         → DUPLICATE_EVENT (state unchanged, no run)
-ratings v2  → new version    → processed normally
-```
-
-Detection logic is in `Orchestrator._is_duplicate_event()`:
-
-```python
-existing.is_ready() and existing.version == event.version
-```
-
-Because dataset state is loaded from disk at construction time, duplicate
-detection survives program restarts.
-
-### Idempotent logical-run creation
-
-When the ALL condition is TRIGGERED, a deterministic **trigger key** is derived:
-
-```
-SHA-256( pipeline_name | dataset1=version1 | dataset2=version2 | ... )
-```
-
-Datasets are sorted alphabetically so the key is order-independent.  The same
-pipeline + same dataset versions always produce the **same** 64-character hex key.
-
-```
-users=v1, watch_history=v1, ratings=v1  → trigger_key = 4a2f...
-users=v1, watch_history=v1, ratings=v2  → trigger_key = 9c8b...  (new key, new run)
-```
-
-The `RunRegistry` maps `trigger_key → LogicalRun` in `state/<pipeline>_runs.json`.
-Before creating a run, the orchestrator checks the registry — if the key already
-exists, no second run is created.
-
-### Why this is different from CSV-content deduplication
-
-| This framework detects | NOT |
-|---|---|
-| Same **event metadata** (dataset name + version) replayed | Duplicate rows inside a CSV |
-| Same **dataset-version combination** triggering again | Duplicate data content in a file |
-| Same **trigger key** (pipeline + all versions) → same run | Identical file hashes |
-
-Dataset identity and version come exclusively from event metadata and pipeline
-configuration.  The CSV files are never opened, read, or hashed.
-
-### Run registry JSON (example)
-
-```json
-{
-  "pipeline_name": "movie_analytics",
-  "runs": [
-    {
-      "run_id": "1da29283de5f",
-      "pipeline_name": "movie_analytics",
-      "triggered_at": "2026-09-14T...",
-      "trigger_versions": { "ratings": "v1", "users": "v1", "watch_history": "v1" },
-      "trigger_key": "4a2f..."
-    }
-  ]
-}
-```
-
-### Demo steps
-
-| Step | Event | Outcome | Runs |
-|---|---|---|---|
-| 1 | `users v1` | BLOCKED — `ratings, watch_history` missing | 0 |
-| 2 | `watch_history v1` | BLOCKED — `ratings` missing | 0 |
-| 3 | `ratings v1` | TRIGGERED — run CREATED | 1 |
-| 4 | `ratings v1` | DUPLICATE_EVENT — ignored | 1 |
-| 5 | `ratings v2` | TRIGGERED — new version, new run CREATED | 2 |
-
-### Test result
-
-```
-Ran 133 tests in 0.448s
-OK
-```
-*(88 existing + 45 new — zero regressions)*
-
----
-
-## Step 6 — Simulated Pipeline Trigger *(implemented)*
-
-### What was added
-
-| File | Action |
-|---|---|
-| `src/adapters/pipeline_trigger.py` | **New** — `trigger_pipeline()` function |
-| `src/models/process_result.py` | Updated — Added `pipeline_trigger_result` field |
-| `src/engine/orchestrator.py` | Updated — calls trigger adapter for new runs |
-| `demo.py` | Updated — displays trigger result |
-| `tests/test_orchestrator.py` | Updated — 5 new tests for the simulated trigger |
-
-### Simulated trigger approach
-The orchestrator now invokes `trigger_pipeline(pipeline_name, run_id, dataset_versions)` ONLY when a **new** logical run is created (`run_was_new=True`).
-
-If the outcome is `BLOCKED`, `DUPLICATE_EVENT`, or if an `EXISTING` logical run was found, the trigger is completely skipped. 
-The prototype intentionally uses a simulated adapter returning `"SIMULATED_PIPELINE_TRIGGER"`. 
-Real Apache Airflow integration, Kafka consumption, and PostgreSQL tracking are explicitly reserved for future objectives and are not implemented here. 
-
-### Demo steps (Updated)
-
-| Step | Event | Outcome | Runs | Trigger |
-|---|---|---|---|---|
-| 1..N-1 | `dataset_name v1` | BLOCKED | 0 | - |
-| N | `last_dataset v1` | TRIGGERED — run CREATED | 1 | SIMULATED_PIPELINE_TRIGGER |
-| N+1 | `last_dataset v1` | DUPLICATE_EVENT — ignored | 1 | - |
-| N+2 | `last_dataset v2` | TRIGGERED — new version, new run CREATED | 2 | SIMULATED_PIPELINE_TRIGGER |
+### Phase 4: Production Pipeline Execution & Monitoring (Objective O5)
+- Replace `src/adapters/pipeline_trigger.py` with genuine HTTP client calls to the **Apache Airflow REST API** (`/api/v1/dags/{dag_id}/dagRuns`).
+- Implement an event-driven monitoring API (via FastAPI) to expose dependency DAG status.
+- Build a **React** web dashboard providing real-time visual DAG monitoring and blocked dependency inspection.
+- Package the complete architecture into **Docker Compose** service definitions for multi-container deployment.
