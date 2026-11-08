@@ -200,7 +200,7 @@ class TestDatasetStateModel(unittest.TestCase):
     def test_to_dict_keys(self) -> None:
         ds = DatasetState("ratings", STATUS_READY, "v1", "ts")
         d = ds.to_dict()
-        self.assertEqual(set(d.keys()), {"dataset_name", "status", "version", "last_updated"})
+        self.assertEqual(set(d.keys()), {"dataset_name", "status", "version", "last_updated", "accepted_sequence", "last_event_id"})
 
     def test_from_dict_round_trip(self) -> None:
         ds = DatasetState("ratings", STATUS_READY, "v1", "2025-01-01T00:00:00+00:00")

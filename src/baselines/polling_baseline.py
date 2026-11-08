@@ -27,13 +27,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import tempfile
+import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
+import uuid
 
 from src.adapters.event_simulator import make_event
 from src.engine.orchestrator import Orchestrator
 from src.engine.run_registry import build_trigger_key
+from src.engine.storage import StorageBackend, JsonFileStorage, InMemoryStorage
 from src.models.dataset_event import DatasetEvent
 from src.models.dataset_state import DatasetState, STATUS_READY, STATUS_MISSING
+from src.models.logical_run import LogicalRun, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PipelineConfig
 from src.models.pipeline_decision import VERDICT_TRIGGERED, VERDICT_BLOCKED
 from src.models.process_result import OUTCOME_TRIGGERED, OUTCOME_BLOCKED, OUTCOME_DUPLICATE_EVENT
@@ -69,6 +73,7 @@ def make_timed_event(
     dataset_name: str,
     version: str,
     base_iso: str = "2025-01-01T00:00:00+00:00",
+    sequence: Optional[int] = None,
 ) -> TimedEvent:
     """Convenience helper to create a ``TimedEvent`` with a deterministic timestamp.
 
@@ -77,6 +82,7 @@ def make_timed_event(
         dataset_name: Dataset identifier.
         version:      Version string.
         base_iso:     Base ISO-8601 timestamp string representing t=0.0.
+        sequence:     Optional integer sequence number (passed to make_event).
 
     Returns:
         A ``TimedEvent`` with a deterministic ISO-8601 timestamp string
@@ -85,7 +91,7 @@ def make_timed_event(
     base_dt = datetime.fromisoformat(base_iso)
     event_dt = base_dt + timedelta(seconds=float(time))
     iso_str = event_dt.isoformat()
-    ev = make_event(dataset_name, version, clock=lambda: iso_str)
+    ev = make_event(dataset_name, version, clock=lambda: iso_str, sequence=sequence)
     return TimedEvent(time=float(time), event=ev)
 
 
@@ -94,16 +100,18 @@ class TriggerRecord:
     """Record of a pipeline trigger invocation.
 
     Attributes:
-        timestamp:        Simulated time when the trigger was fired.
-        pipeline_name:    Pipeline identifier.
-        trigger_versions: Mapping of required dataset name -> version that triggered.
-        trigger_key:      Deterministic trigger key for idempotency tracking.
+        timestamp:             Simulated time when the trigger was fired.
+        pipeline_name:         Pipeline identifier.
+        trigger_versions:      Mapping of required dataset name -> version that triggered.
+        trigger_key:           Deterministic trigger key for idempotency tracking.
+        processing_latency_ms: Measured elapsed wall-clock processing duration in milliseconds.
     """
 
     timestamp: float
     pipeline_name: str
     trigger_versions: Dict[str, str]
     trigger_key: str
+    processing_latency_ms: Optional[float] = None
 
 
 @dataclass
@@ -111,22 +119,24 @@ class ApproachResult:
     """Execution metrics and audit trail for a single orchestration approach.
 
     Attributes:
-        approach_name:     "event_driven" or "polling".
-        verdict:           "TRIGGERED" or "BLOCKED".
-        is_triggered:      True if the approach triggered at least once.
-        detection_time:    Simulated timestamp when ALL dependencies were detected
-                           ready and the pipeline fired (None if BLOCKED).
-        detection_latency: Difference between detection_time and the arrival time
-                           of the final required dependency (None if BLOCKED).
-        triggers:          List of all ``TriggerRecord``s emitted.
-        trigger_count:     Total number of triggers fired.
-        missed_trigger:    True if all dependencies became ready but approach failed
-                           to trigger.
-        duplicate_trigger: True if triggered more than once for identical versions.
-        poll_count:        Total periodic poll checks performed (0 for event-driven).
-        eval_count:        Total condition evaluation checks performed.
-        missing_datasets:  Tuple of datasets still missing at conclusion.
-        final_states:      Snapshot of dataset states at conclusion.
+        approach_name:           "event_driven" or "polling".
+        verdict:                 "TRIGGERED" or "BLOCKED".
+        is_triggered:            True if the approach triggered at least once.
+        detection_time:          Simulated timestamp when ALL dependencies were detected
+                                 ready and the pipeline fired (None if BLOCKED).
+        detection_latency:       Difference between detection_time and the arrival time
+                                 of the final required dependency (None if BLOCKED).
+        triggers:                List of all ``TriggerRecord``s emitted.
+        trigger_count:           Total number of triggers fired.
+        missed_trigger:          True if all dependencies became ready but approach failed
+                                 to trigger.
+        duplicate_trigger:       True if triggered more than once for identical versions.
+        poll_count:              Total periodic poll checks performed (0 for event-driven).
+        eval_count:              Total condition evaluation checks performed.
+        missing_datasets:        Tuple of datasets still missing at conclusion.
+        final_states:            Snapshot of dataset states at conclusion.
+        processing_latencies_ms: Measured event-to-trigger or observation-to-decision
+                                 processing duration (ms) for all triggers.
     """
 
     approach_name: str
@@ -142,6 +152,7 @@ class ApproachResult:
     eval_count: int = 0
     missing_datasets: Tuple[str, ...] = ()
     final_states: Dict[str, DatasetState] = field(default_factory=dict)
+    processing_latencies_ms: List[float] = field(default_factory=list)
 
 
 @dataclass
@@ -196,6 +207,7 @@ class PollingBaseline:
         polling_interval: float,
         start_time: float = 0.0,
         clock: Optional[Callable[[], float]] = None,
+        storage: Optional[StorageBackend] = None,
     ) -> None:
         if polling_interval <= 0:
             raise ValueError(f"polling_interval must be positive, got {polling_interval}")
@@ -204,15 +216,35 @@ class PollingBaseline:
         self._polling_interval = float(polling_interval)
         self._current_time = float(start_time)
         self._clock = clock
+        self._storage = storage
 
-        # State tracking
-        self._states: Dict[str, DatasetState] = {
-            ds: DatasetState(dataset_name=ds, status=STATUS_MISSING)
-            for ds in sorted(config.required_datasets)
-        }
+        # State tracking: initialize from storage if provided, otherwise in-memory dict
+        if self._storage is not None:
+            self._states: Dict[str, DatasetState] = self._storage.initialize_state(
+                config.pipeline_name, config.required_datasets
+            )
+            loaded_runs, loaded_idx = self._storage.load_runs(config.pipeline_name)
+            self._triggered_keys: Set[str] = set(loaded_idx.keys())
+            self._triggers: List[TriggerRecord] = [
+                TriggerRecord(
+                    timestamp=0.0,
+                    pipeline_name=r.pipeline_name,
+                    trigger_versions=r.trigger_versions,
+                    trigger_key=k,
+                )
+                for r in loaded_runs
+                for k, v in loaded_idx.items()
+                if v == r.run_id
+            ]
+        else:
+            self._states = {
+                ds: DatasetState(dataset_name=ds, status=STATUS_MISSING)
+                for ds in sorted(config.required_datasets)
+            }
+            self._triggered_keys = set()
+            self._triggers = []
+
         self._seen_events: Set[Tuple[str, str]] = set()
-        self._triggered_keys: Set[str] = set()
-        self._triggers: List[TriggerRecord] = []
         self._poll_count: int = 0
         self._eval_count: int = 0
 
@@ -227,6 +259,21 @@ class PollingBaseline:
     @property
     def states(self) -> Dict[str, DatasetState]:
         return dict(self._states)
+
+    @property
+    def storage(self) -> Optional[StorageBackend]:
+        """The storage backend used by this poller, or None if in-memory default."""
+        return self._storage
+
+    @property
+    def triggers(self) -> List[TriggerRecord]:
+        """List of trigger records recorded so far."""
+        return list(self._triggers)
+
+    @property
+    def trigger_count(self) -> int:
+        """Count of trigger records recorded so far."""
+        return len(self._triggers)
 
     def get_time(self) -> float:
         """Return the current simulated time."""
@@ -260,22 +307,42 @@ class PollingBaseline:
         Returns:
             A ``TriggerRecord`` if a new trigger occurred on this poll, else None.
         """
+        t_poll_start = time.perf_counter()
         self.set_time(current_time)
         self._poll_count += 1
 
         # 1. Ingest all events that arrived at or before current_time
+        state_changed = False
         for te in available_events:
             if te.time <= current_time:
                 key = (te.dataset_name, te.version)
                 if key not in self._seen_events:
                     self._seen_events.add(key)
                     if te.dataset_name in self._config.required_datasets:
-                        self._states[te.dataset_name] = DatasetState(
-                            dataset_name=te.dataset_name,
-                            status=STATUS_READY,
-                            version=te.version,
-                            last_updated=te.event.timestamp,
-                        )
+                        current = self._states.get(te.dataset_name)
+                        # Reject stale events if sequence is lower than accepted
+                        is_stale = False
+                        if (
+                            te.event.sequence is not None
+                            and current is not None
+                            and current.accepted_sequence is not None
+                        ):
+                            if te.event.sequence < current.accepted_sequence:
+                                is_stale = True
+
+                        if not is_stale:
+                            self._states[te.dataset_name] = DatasetState(
+                                dataset_name=te.dataset_name,
+                                status=STATUS_READY,
+                                version=te.version,
+                                last_updated=te.event.timestamp,
+                                accepted_sequence=te.event.sequence,
+                            )
+                            state_changed = True
+
+        # Persist updated state if storage is provided and state actually changed
+        if state_changed and self._storage is not None:
+            self._storage.save_state(self._config.pipeline_name, self._states)
 
         # 2. Evaluate condition
         self._eval_count += 1
@@ -299,13 +366,30 @@ class PollingBaseline:
             name: self._states[name].version or ""
             for name in self._config.required_datasets
         }
+        poll_latency_ms = (time.perf_counter() - t_poll_start) * 1000.0
         record = TriggerRecord(
             timestamp=current_time,
             pipeline_name=self._config.pipeline_name,
             trigger_versions=versions,
             trigger_key=trigger_key,
+            processing_latency_ms=poll_latency_ms,
         )
         self._triggers.append(record)
+
+        # Persist logical run if storage is provided
+        if self._storage is not None:
+            run = LogicalRun(
+                run_id=uuid.uuid4().hex[:12],
+                pipeline_name=self._config.pipeline_name,
+                triggered_at=datetime.now(tz=timezone.utc).isoformat(),
+                trigger_versions=versions,
+                status=RUN_STATUS_TRIGGERED,
+            )
+            existing_runs, existing_idx = self._storage.load_runs(self._config.pipeline_name)
+            existing_runs.append(run)
+            existing_idx[trigger_key] = run.run_id
+            self._storage.save_runs(self._config.pipeline_name, existing_runs, existing_idx)
+
         return record
 
     def run_workload(
@@ -366,6 +450,12 @@ class PollingBaseline:
                 break
             keys_seen.add(tr.trigger_key)
 
+        latencies = [
+            tr.processing_latency_ms
+            for tr in self._triggers
+            if tr.processing_latency_ms is not None
+        ]
+
         return ApproachResult(
             approach_name="polling",
             verdict=VERDICT_TRIGGERED if is_triggered else VERDICT_BLOCKED,
@@ -380,6 +470,7 @@ class PollingBaseline:
             eval_count=self._eval_count,
             missing_datasets=tuple(missing),
             final_states=dict(self._states),
+            processing_latencies_ms=latencies,
         )
 
 
@@ -391,13 +482,28 @@ class EventDrivenBaseline:
     """Executes a workload against the production event-driven Orchestrator.
 
     Processes events immediately upon arrival at simulated time ``te.time``.
+
+    Args:
+        config:    Pipeline configuration.
+        state_dir: Directory where JSON state files are stored (used when storage is None).
+        storage:   Optional StorageBackend instance. If omitted, uses JsonFileStorage(state_dir).
     """
 
-    def __init__(self, config: PipelineConfig, state_dir: Path) -> None:
+    def __init__(
+        self,
+        config: PipelineConfig,
+        state_dir: Optional[Path] = None,
+        storage: Optional[StorageBackend] = None,
+    ) -> None:
         self._config = config
-        self._orchestrator = Orchestrator(config, state_dir)
+        self._orchestrator = Orchestrator(config, state_dir=state_dir, storage=storage)
         self._triggers: List[TriggerRecord] = []
         self._eval_count: int = 0
+
+    @property
+    def storage(self) -> StorageBackend:
+        """The storage backend used by the underlying orchestrator."""
+        return self._orchestrator.storage
 
     def run_workload(
         self,
@@ -416,13 +522,14 @@ class EventDrivenBaseline:
         """
         # Sort workload by time to ensure chronological event delivery
         sorted_workload = sorted(workload, key=lambda te: te.time)
+        latencies: List[float] = []
 
         for te in sorted_workload:
             # Orchestrator processes event
             self._eval_count += 1
             result = self._orchestrator.process(te.event)
 
-            if result.outcome == OUTCOME_TRIGGERED and result.run_was_new:
+            if result.outcome == OUTCOME_TRIGGERED and result.run_was_new and not getattr(result, "is_recovery", False):
                 versions = {
                     name: self._orchestrator.states[name].version or ""
                     for name in self._config.required_datasets
@@ -433,8 +540,11 @@ class EventDrivenBaseline:
                     pipeline_name=self._config.pipeline_name,
                     trigger_versions=versions,
                     trigger_key=key,
+                    processing_latency_ms=result.processing_latency_ms,
                 )
                 self._triggers.append(tr)
+                if result.processing_latency_ms is not None:
+                    latencies.append(result.processing_latency_ms)
 
         # Check final readiness
         missing: List[str] = []
@@ -474,6 +584,7 @@ class EventDrivenBaseline:
             eval_count=self._eval_count,
             missing_datasets=tuple(missing),
             final_states=dict(self._orchestrator.states),
+            processing_latencies_ms=latencies,
         )
 
 
@@ -487,6 +598,7 @@ def compare_baselines(
     polling_interval: float,
     start_time: float = 0.0,
     end_time: Optional[float] = None,
+    storage_mode: str = "disk",
 ) -> BaselineComparison:
     """Run event-driven and polling baselines against an identical workload.
 
@@ -502,6 +614,7 @@ def compare_baselines(
         polling_interval: Polling frequency in seconds.
         start_time:       Simulation start time for the poller.
         end_time:         Optional cutoff time for the poller.
+        storage_mode:     Storage backend mode ('disk' or 'memory'). Defaults to 'disk'.
 
     Returns:
         A ``BaselineComparison`` object containing full execution metrics for
@@ -525,18 +638,30 @@ def compare_baselines(
     all_ready = all(name in ready_times for name in config.required_datasets)
     final_ready_time = max(ready_times.values()) if all_ready else None
 
-    # 2. Run Event-Driven Baseline in a temporary directory
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        ed_baseline = EventDrivenBaseline(config, Path(tmp_dir))
+    # 2. Run both baselines with equivalent, isolated storage
+    if storage_mode == "memory":
+        ed_storage = InMemoryStorage()
+        pb_storage = InMemoryStorage()
+        ed_baseline = EventDrivenBaseline(config, storage=ed_storage)
+        pb = PollingBaseline(config, polling_interval=polling_interval, start_time=start_time, storage=pb_storage)
         ed_result = ed_baseline.run_workload(sorted_workload, final_dependency_ready_time=final_ready_time)
-
-    # 3. Run Polling Baseline
-    pb = PollingBaseline(config, polling_interval=polling_interval, start_time=start_time)
-    poll_result = pb.run_workload(
-        sorted_workload,
-        end_time=end_time,
-        final_dependency_ready_time=final_ready_time,
-    )
+        poll_result = pb.run_workload(
+            sorted_workload,
+            end_time=end_time,
+            final_dependency_ready_time=final_ready_time,
+        )
+    else:
+        with tempfile.TemporaryDirectory() as ed_tmp, tempfile.TemporaryDirectory() as pb_tmp:
+            ed_storage = JsonFileStorage(Path(ed_tmp))
+            pb_storage = JsonFileStorage(Path(pb_tmp))
+            ed_baseline = EventDrivenBaseline(config, storage=ed_storage)
+            pb = PollingBaseline(config, polling_interval=polling_interval, start_time=start_time, storage=pb_storage)
+            ed_result = ed_baseline.run_workload(sorted_workload, final_dependency_ready_time=final_ready_time)
+            poll_result = pb.run_workload(
+                sorted_workload,
+                end_time=end_time,
+                final_dependency_ready_time=final_ready_time,
+            )
 
     # 4. Verify semantic equivalence
     # Both must reach the same verdict and missing datasets

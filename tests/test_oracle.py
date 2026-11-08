@@ -16,8 +16,12 @@ from src.baselines.oracle import (
     ORACLE_BLOCKED,
     ORACLE_TRIGGERED,
     OracleDecision,
+    OracleExpectedRun,
+    OracleTraceResult,
     is_dataset_ready,
+    oracle_compute_trigger_key,
     oracle_evaluate_all,
+    oracle_evaluate_workload,
 )
 from src.engine.condition_engine import evaluate_condition
 from src.models.dataset_state import (
@@ -292,6 +296,117 @@ class TestOracleVsProductionEvaluator(unittest.TestCase):
         self.assertEqual(prod.verdict, oracle.verdict)
         self.assertEqual(prod.missing_datasets, ("b",))
         self.assertEqual(prod.missing_datasets, oracle.missing_datasets)
+
+
+# ---------------------------------------------------------------------------
+# Unit Tests for Oracle Workload-Level Evaluation & Trigger Keys
+# ---------------------------------------------------------------------------
+
+class TestOracleTriggerKey(unittest.TestCase):
+    """Test oracle_compute_trigger_key independence and consistency."""
+
+    def test_deterministic_hashing(self) -> None:
+        k1 = oracle_compute_trigger_key("pipeline_a", ["ds1", "ds2"], {"ds1": "v1", "ds2": "v2"})
+        k2 = oracle_compute_trigger_key("pipeline_a", ["ds2", "ds1"], {"ds1": "v1", "ds2": "v2"})
+        self.assertEqual(k1, k2)
+        self.assertEqual(len(k1), 64)  # sha256 hex string
+
+    def test_version_change_changes_key(self) -> None:
+        k1 = oracle_compute_trigger_key("p", ["d1"], {"d1": "v1"})
+        k2 = oracle_compute_trigger_key("p", ["d1"], {"d1": "v2"})
+        self.assertNotEqual(k1, k2)
+
+    def test_dataset_name_changes_key(self) -> None:
+        k1 = oracle_compute_trigger_key("p", ["d1"], {"d1": "v1"})
+        k2 = oracle_compute_trigger_key("p", ["d2"], {"d2": "v1"})
+        self.assertNotEqual(k1, k2)
+
+
+class TestOracleWorkloadEvaluation(unittest.TestCase):
+    """Test oracle_evaluate_workload across workload patterns."""
+
+    def setUp(self) -> None:
+        self.config = _make_config(("ds_a", "ds_b", "ds_c"), name="test_pipe")
+
+    def test_in_order_workload_triggers_once(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_a", "v1", sequence=1),
+            make_timed_event(2.0, "ds_b", "v1", sequence=1),
+            make_timed_event(3.0, "ds_c", "v1", sequence=1),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
+        self.assertEqual(res.final_missing_datasets, ())
+        self.assertEqual(len(res.expected_runs), 1)
+        self.assertEqual(res.expected_runs[0].trigger_index, 0)
+        self.assertEqual(res.final_accepted_versions["ds_c"], "v1")
+
+    def test_incomplete_workload_blocks(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_a", "v1", sequence=1),
+            make_timed_event(2.0, "ds_b", "v1", sequence=1),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_BLOCKED)
+        self.assertEqual(res.total_runs_expected, 0)
+        self.assertEqual(res.final_missing_datasets, ("ds_c",))
+
+    def test_duplicate_event_suppressed(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_a", "v1", sequence=1),
+            make_timed_event(2.0, "ds_b", "v1", sequence=1),
+            make_timed_event(3.0, "ds_c", "v1", sequence=1),
+            make_timed_event(4.0, "ds_a", "v1", sequence=1),  # Duplicate
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
+
+    def test_out_of_order_workload_triggers_on_final(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_c", "v1", sequence=1),
+            make_timed_event(2.0, "ds_a", "v1", sequence=1),
+            make_timed_event(3.0, "ds_b", "v1", sequence=1),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
+        self.assertEqual(len(res.expected_runs), 1)
+        self.assertEqual(res.expected_runs[0].trigger_versions, {"ds_a": "v1", "ds_b": "v1", "ds_c": "v1"})
+
+    def test_stale_event_rejected(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_a", "v2", sequence=2),
+            make_timed_event(2.0, "ds_a", "v1", sequence=1),  # Stale, sequence 1 < 2
+            make_timed_event(3.0, "ds_b", "v1", sequence=1),
+            make_timed_event(4.0, "ds_c", "v1", sequence=1),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
+        self.assertEqual(res.expected_runs[0].trigger_versions["ds_a"], "v2")
+        self.assertEqual(res.final_accepted_versions["ds_a"], "v2")
+
+    def test_replay_after_trigger_suppressed(self) -> None:
+        from src.baselines.polling_baseline import make_timed_event
+        workload = [
+            make_timed_event(1.0, "ds_a", "v1", sequence=1),
+            make_timed_event(2.0, "ds_b", "v1", sequence=1),
+            make_timed_event(3.0, "ds_c", "v1", sequence=1),
+            # Replay all 3
+            make_timed_event(4.0, "ds_a", "v1", sequence=1),
+            make_timed_event(5.0, "ds_b", "v1", sequence=1),
+            make_timed_event(6.0, "ds_c", "v1", sequence=1),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
 
 
 if __name__ == "__main__":
