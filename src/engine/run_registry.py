@@ -26,6 +26,8 @@ What the run registry does NOT do
 
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -186,7 +188,7 @@ class RunRegistry:
                 self._index[trigger_key] = run.run_id
 
     def _save(self) -> None:
-        """Persist all runs to disk, including the trigger key index."""
+        """Persist all runs to disk atomically, including the trigger key index."""
         self._state_dir.mkdir(parents=True, exist_ok=True)
         # Reconstruct the inverted index for serialisation.
         key_for_run: Dict[str, str] = {v: k for k, v in self._index.items()}
@@ -198,12 +200,30 @@ class RunRegistry:
                 for run in self._runs
             ],
         }
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        tmp_path: Optional[Path] = None
+
         try:
-            self._registry_file.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
+            with tempfile.NamedTemporaryFile(
+                mode="w",
                 encoding="utf-8",
-            )
+                dir=self._state_dir,
+                prefix=f".{self._pipeline_name}_runs_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(serialized)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, self._registry_file)
         except OSError as exc:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             raise RunRegistryError(
                 f"Cannot write run registry '{self._registry_file}': {exc}"
             ) from exc

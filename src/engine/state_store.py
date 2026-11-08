@@ -15,9 +15,11 @@ names or assume any particular set of datasets.
 """
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 from src.models.dataset_state import DatasetState, STATUS_MISSING
 from src.models.pipeline_config import PipelineConfig
@@ -128,10 +130,12 @@ def save_state(
     states: Dict[str, DatasetState],
     state_dir: Path,
 ) -> None:
-    """Persist the current dataset states to disk.
+    """Persist the current dataset states to disk atomically.
 
-    The file is written atomically: data is serialized to a string first,
-    then written in a single call to avoid partial writes.
+    To prevent partial writes or file corruption if a process crashes
+    mid-write, data is serialized and written to a temporary file in the same
+    directory, flushed and synced to storage, and then replaced atomically
+    via os.replace().
 
     Args:
         pipeline_name: Used to derive the state file name.
@@ -139,7 +143,7 @@ def save_state(
         state_dir:     Directory where JSON state files are stored.
 
     Raises:
-        StateStoreError: If the file cannot be written.
+        StateStoreError: If the file cannot be written or replaced.
     """
     state_dir.mkdir(parents=True, exist_ok=True)
     state_file = _state_file_path(state_dir, pipeline_name)
@@ -150,12 +154,30 @@ def save_state(
         "datasets": [ds.to_dict() for ds in states.values()],
     }
 
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    tmp_path: Optional[Path] = None
+
     try:
-        state_file.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
+        with tempfile.NamedTemporaryFile(
+            mode="w",
             encoding="utf-8",
-        )
+            dir=state_dir,
+            prefix=f".{pipeline_name}_state_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+
+        os.replace(tmp_path, state_file)
     except OSError as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         raise StateStoreError(
             f"Cannot write state file '{state_file}': {exc}"
         ) from exc

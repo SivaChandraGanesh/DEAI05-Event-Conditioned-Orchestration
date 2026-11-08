@@ -227,5 +227,48 @@ class TestRunRegistryPersistence(unittest.TestCase):
             self.assertEqual(reg.all_runs, [])
 
 
+class TestAtomicRunRegistryPersistence(unittest.TestCase):
+    """Tests verifying atomic file replacement and cleanup in RunRegistry._save()."""
+
+    def test_temporary_files_are_cleaned_up_on_successful_save(self) -> None:
+        config = _cfg()
+        states = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            key = build_trigger_key(config, states)
+            reg.create_run(key, config, states)
+
+            registry_file = state_dir / f"{config.pipeline_name}_runs.json"
+            self.assertTrue(registry_file.exists())
+
+            tmp_files = list(state_dir.glob("*.tmp"))
+            self.assertEqual(tmp_files, [])
+
+    def test_existing_runs_preserved_when_replacement_fails(self) -> None:
+        config = _cfg()
+        states1 = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        states2 = {"ds_a": _ready("ds_a", "v2"), "ds_b": _ready("ds_b", "v2")}
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            key1 = build_trigger_key(config, states1)
+            run1 = reg.create_run(key1, config, states1)
+
+            key2 = build_trigger_key(config, states2)
+            from unittest.mock import patch
+            with patch("os.replace", side_effect=OSError("Disk failure on registry replace")):
+                with self.assertRaises(RunRegistryError):
+                    reg.create_run(key2, config, states2)
+
+            # Reload fresh registry from disk: original run must be preserved
+            fresh_reg = RunRegistry(config.pipeline_name, state_dir)
+            self.assertEqual(len(fresh_reg.all_runs), 1)
+            self.assertEqual(fresh_reg.all_runs[0].run_id, run1.run_id)
+
+            # Confirm temporary files were cleaned up
+            tmp_files = list(state_dir.glob("*.tmp"))
+            self.assertEqual(tmp_files, [])
+
+
 if __name__ == "__main__":
     unittest.main()

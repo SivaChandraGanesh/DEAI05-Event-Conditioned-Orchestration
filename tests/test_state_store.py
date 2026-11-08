@@ -217,5 +217,51 @@ class TestDatasetStateModel(unittest.TestCase):
         self.assertIsNone(ds.last_updated)
 
 
+class TestAtomicStatePersistence(unittest.TestCase):
+    """Tests verifying atomic file replacement and error cleanup in save_state()."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_temporary_files_are_cleaned_up_on_successful_save(self) -> None:
+        config = _make_config()
+        states = {"ds_a": DatasetState("ds_a", STATUS_READY, "v1")}
+        save_state(config.pipeline_name, states, self.state_dir)
+
+        # Confirm target state file exists
+        state_file = self.state_dir / f"{config.pipeline_name}_state.json"
+        self.assertTrue(state_file.exists())
+
+        # Confirm no leftover .tmp files exist in state directory
+        tmp_files = list(self.state_dir.glob("*.tmp"))
+        self.assertEqual(tmp_files, [])
+
+    def test_existing_state_preserved_when_replacement_fails(self) -> None:
+        config = _make_config()
+        initial_states = {"ds_a": DatasetState("ds_a", STATUS_READY, "v1", "ts1")}
+        save_state(config.pipeline_name, initial_states, self.state_dir)
+
+        # Attempt to save corrupted new state where os.replace raises OSError
+        corrupted_states = {"ds_a": DatasetState("ds_a", STATUS_READY, "v2", "ts2")}
+
+        from unittest.mock import patch
+        with patch("os.replace", side_effect=OSError("Disk write error during replacement")):
+            with self.assertRaises(StateStoreError):
+                save_state(config.pipeline_name, corrupted_states, self.state_dir)
+
+        # Verify initial state on disk remains intact and loadable
+        reloaded = load_state(config, self.state_dir)
+        self.assertEqual(reloaded["ds_a"].version, "v1")
+        self.assertEqual(reloaded["ds_a"].last_updated, "ts1")
+
+        # Confirm temporary file was unlinked/cleaned up
+        tmp_files = list(self.state_dir.glob("*.tmp"))
+        self.assertEqual(tmp_files, [])
+
+
 if __name__ == "__main__":
     unittest.main()
