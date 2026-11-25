@@ -32,6 +32,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 from src.adapters.event_simulator import make_event
+from src.engine.condition_engine import UnsupportedConditionError
 from src.engine.orchestrator import Orchestrator, classify_event_against_state
 from src.engine.run_registry import build_trigger_key
 from src.engine.storage import StorageBackend, JsonFileStorage, InMemoryStorage
@@ -211,6 +212,16 @@ class PollingBaseline:
     ) -> None:
         if polling_interval <= 0:
             raise ValueError(f"polling_interval must be positive, got {polling_interval}")
+        if (
+            config.has_freshness_windows
+            or config.has_condition_rule
+            or config.is_partitioned
+            or config.trigger_condition != "ALL"
+        ):
+            raise UnsupportedConditionError(
+                "PollingBaseline currently supports UNPARTITIONED ALL-only configurations "
+                "without freshness windows or generalized condition_rule expressions."
+            )
 
         self._config = config
         self._polling_interval = float(polling_interval)
@@ -504,6 +515,16 @@ class EventDrivenBaseline:
         state_dir: Optional[Path] = None,
         storage: Optional[StorageBackend] = None,
     ) -> None:
+        if (
+            config.has_freshness_windows
+            or config.has_condition_rule
+            or config.is_partitioned
+            or config.trigger_condition != "ALL"
+        ):
+            raise UnsupportedConditionError(
+                "EventDrivenBaseline benchmark runner currently supports UNPARTITIONED ALL-only "
+                "configurations without freshness windows or generalized condition_rule expressions."
+            )
         self._config = config
         self._orchestrator = Orchestrator(config, state_dir=state_dir, storage=storage)
         self._triggers: List[TriggerRecord] = []
@@ -629,6 +650,16 @@ def compare_baselines(
         A ``BaselineComparison`` object containing full execution metrics for
         both approaches.
     """
+    if (
+        config.has_freshness_windows
+        or config.has_condition_rule
+        or config.is_partitioned
+        or config.trigger_condition != "ALL"
+    ):
+        raise UnsupportedConditionError(
+            "compare_baselines() currently supports UNPARTITIONED ALL-only configurations "
+            "without freshness windows or generalized condition_rule expressions."
+        )
     # 1. Determine when each required dataset first becomes READY in the workload
     sorted_workload = sorted(workload, key=lambda te: te.time)
     ready_times: Dict[str, float] = {}

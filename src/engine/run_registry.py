@@ -35,7 +35,7 @@ from typing import Dict, List, Optional
 
 from src.models.logical_run import LogicalRun, RUN_STATUS_PENDING, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PipelineConfig
-from src.models.dataset_state import DatasetState
+from src.models.dataset_state import DatasetState, validate_partition_key
 from src.engine.storage import StorageBackend, JsonFileStorage, RunRegistryError
 
 
@@ -50,33 +50,67 @@ class DuplicateRunConflictError(RunRegistryError, ValueError):
 def build_trigger_key(
     config: PipelineConfig,
     states: Dict[str, DatasetState],
+    *,
+    partition_key: Optional[str] = None,
 ) -> str:
-    """Derive a deterministic trigger key from the pipeline and dataset versions.
+    """Derive a deterministic trigger key from the pipeline, partition, and versions.
 
-    The key is a stable SHA-256 hex digest computed from:
-      pipeline_name | dataset1=version1 | dataset2=version2 | ...
-
-    Dataset names are sorted so the key is order-independent.
-
-    The key does NOT depend on timestamps, run IDs, or file contents.
-    The same pipeline + same dataset versions always yield the same key.
-
-    Args:
-        config: Pipeline configuration (supplies pipeline name and the
-                set of required datasets).
-        states: Current dataset states.  Only required datasets are included
-                in the key; extra datasets are ignored.
-
-    Returns:
-        A hex string (64 characters, SHA-256).
+    - Unpartitioned configs keep the canonical ``pipeline|ds1=v1|ds2=v2`` SHA-256.
+    - Partitioned configs (``SAME_PARTITION``) require an explicit ``partition_key``
+      and encode ``(pipeline_name, partition_key, versions)`` via canonical JSON
+      so distinct partitions never collide with each other or unpartitioned keys.
     """
-    parts = [config.pipeline_name]
-    for name in sorted(config.required_datasets):
+    validated_pk = validate_partition_key(partition_key)
+    if config.is_partitioned:
+        if validated_pk is None:
+            raise ValueError(
+                f"partition_key is required when deriving trigger key for "
+                f"partition-aware pipeline '{config.pipeline_name}'."
+            )
+    elif validated_pk is not None:
+        raise ValueError(
+            f"partition_key={validated_pk!r} is not valid for unpartitioned "
+            f"pipeline '{config.pipeline_name}'."
+        )
+
+    for name in config.required_datasets:
         ds = states.get(name)
-        version = ds.version if (ds and ds.version) else "MISSING"
-        parts.append(f"{name}={version}")
-    raw = "|".join(parts)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if ds is not None and ds.partition_key is not None and ds.partition_key != validated_pk:
+            raise ValueError(
+                f"Cross-partition state contamination for dataset '{name}': "
+                f"expected partition {validated_pk!r}, got {ds.partition_key!r}."
+            )
+
+    if validated_pk is None:
+        parts = [config.pipeline_name]
+        for name in sorted(config.required_datasets):
+            ds = states.get(name)
+            version = ds.version if (ds and ds.version) else "MISSING"
+            parts.append(f"{name}={version}")
+        raw = "|".join(parts)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    version_pairs = [
+        [
+            name,
+            (
+                states[name].version
+                if (name in states and states[name].version)
+                else "MISSING"
+            ),
+        ]
+        for name in sorted(config.required_datasets)
+    ]
+    canonical = json.dumps(
+        {
+            "pipeline_name": config.pipeline_name,
+            "partition_key": validated_pk,
+            "versions": version_pairs,
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -150,29 +184,22 @@ class RunRegistry:
         config: PipelineConfig,
         states: Dict[str, DatasetState],
         status: str = RUN_STATUS_TRIGGERED,
+        *,
+        partition_key: Optional[str] = None,
     ) -> LogicalRun:
-        """Create, persist, and return a LogicalRun for this trigger key.
+        """Create, persist, and return a LogicalRun for this trigger key."""
+        validated_pk = validate_partition_key(partition_key)
+        if config.is_partitioned and validated_pk is None:
+            raise ValueError(
+                f"partition_key is required when creating a run for partitioned "
+                f"pipeline '{config.pipeline_name}'."
+            )
+        if not config.is_partitioned and validated_pk is not None:
+            raise ValueError(
+                f"partition_key={validated_pk!r} cannot be set for unpartitioned "
+                f"pipeline '{config.pipeline_name}'."
+            )
 
-        Enforces single-process uniqueness per ``trigger_key``:
-        - If a run already exists with identical pipeline_name and
-          trigger_versions, returns the existing run unchanged (preserving its
-          original run_id, status, and snapshot without resetting TRIGGERED
-          to PENDING).
-        - If a run exists with conflicting metadata, raises
-          ``DuplicateRunConflictError``.
-        - Otherwise stages the new run, persists to storage, and commits
-          in-memory state only after persistence succeeds.
-
-        Args:
-            trigger_key: The deterministic key derived by ``build_trigger_key``.
-            config:      Pipeline configuration.
-            states:      Current dataset states (versions are captured here).
-            status:      Status of the created run (RUN_STATUS_PENDING or
-                         RUN_STATUS_TRIGGERED). Defaults to RUN_STATUS_TRIGGERED.
-
-        Returns:
-            The existing or newly created ``LogicalRun``.
-        """
         trigger_versions = {
             name: (states[name].version or "MISSING")
             for name in sorted(config.required_datasets)
@@ -183,11 +210,12 @@ class RunRegistry:
             if (
                 existing.pipeline_name != config.pipeline_name
                 or existing.trigger_versions != trigger_versions
+                or existing.partition_key != validated_pk
             ):
                 raise DuplicateRunConflictError(
                     f"Conflicting metadata for existing trigger_key '{trigger_key}': "
-                    f"existing=({existing.pipeline_name}, {existing.trigger_versions}), "
-                    f"requested=({config.pipeline_name}, {trigger_versions})."
+                    f"existing=({existing.pipeline_name}, {existing.partition_key}, {existing.trigger_versions}), "
+                    f"requested=({config.pipeline_name}, {validated_pk}, {trigger_versions})."
                 )
             return existing
 
@@ -197,6 +225,7 @@ class RunRegistry:
             triggered_at=_utc_now(),
             trigger_versions=trigger_versions,
             status=status,
+            partition_key=validated_pk,
         )
         new_runs = [*self._runs, run]
         new_index = {**self._index, trigger_key: run.run_id}
@@ -219,6 +248,7 @@ class RunRegistry:
                     triggered_at=run.triggered_at,
                     trigger_versions=run.trigger_versions,
                     status=status,
+                    partition_key=run.partition_key,
                 )
                 new_runs = list(self._runs)
                 new_runs[i] = updated_run

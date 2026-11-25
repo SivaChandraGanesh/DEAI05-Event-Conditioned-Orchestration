@@ -24,8 +24,10 @@ import unittest
 from pathlib import Path
 
 from src.adapters.event_simulator import make_event
+from src.engine.condition_engine import UnsupportedConditionError
 from src.engine.orchestrator import Orchestrator, UnknownDatasetError
 from src.engine.run_registry import RunRegistry, build_trigger_key
+from src.engine.storage import InMemoryStorage
 from src.models.dataset_state import STATUS_READY, STATUS_MISSING
 from src.models.pipeline_config import PipelineConfig
 from src.models.pipeline_decision import VERDICT_TRIGGERED, VERDICT_BLOCKED
@@ -664,6 +666,45 @@ class TestOrchestratorStateIsolation(unittest.TestCase):
             orch_reloaded = Orchestrator(_movie_config(), state_dir)
             self.assertEqual(orch_reloaded.states["users"].version, "v1")
             self.assertEqual(orch_reloaded.states["ratings"].status, STATUS_MISSING)
+
+
+class TestUnsupportedGeneralizedOrchestrationRejected(unittest.TestCase):
+    """Generalized condition_rule configs must fail explicitly before state mutation or dispatch."""
+
+    def test_orchestrator_init_rejects_condition_rule_without_touching_storage(self) -> None:
+        storage = InMemoryStorage()
+        cfg = PipelineConfig(
+            pipeline_name="movie_analytics_rule",
+            required_datasets=frozenset(["ratings", "users", "watch_history"]),
+            condition_rule="(ratings AND users) OR watch_history",
+        )
+        with self.assertRaises(UnsupportedConditionError):
+            Orchestrator(cfg, storage=storage)
+
+        self.assertEqual(storage.load_state("movie_analytics_rule"), {})
+        self.assertEqual(storage.load_runs("movie_analytics_rule"), ([], {}))
+        self.assertEqual(storage.stats["state_writes"], 0)
+        self.assertEqual(storage.stats["run_writes"], 0)
+
+    def test_orchestrator_process_rejects_condition_rule_before_state_mutation(self) -> None:
+        storage = InMemoryStorage()
+        base_cfg = _movie_config()
+        orch = Orchestrator(base_cfg, storage=storage)
+        rule_cfg = PipelineConfig(
+            pipeline_name="movie_analytics",
+            required_datasets=frozenset(["users", "watch_history", "ratings"]),
+            condition_rule="ANY(users, watch_history, ratings)",
+        )
+        # Swap _config directly to verify process() and reconcile_pending_runs() guards too
+        orch._config = rule_cfg
+        with self.assertRaises(UnsupportedConditionError):
+            orch.process(make_event("users", "v1", sequence=1))
+        with self.assertRaises(UnsupportedConditionError):
+            orch.reconcile_pending_runs()
+
+        # State and runs must remain completely untouched
+        self.assertEqual(orch.states["users"].status, STATUS_MISSING)
+        self.assertEqual(len(orch.run_registry.all_runs), 0)
 
 
 if __name__ == "__main__":

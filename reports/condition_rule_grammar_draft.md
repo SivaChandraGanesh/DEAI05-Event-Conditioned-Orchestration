@@ -1,9 +1,8 @@
-# PROPOSED DESIGN ONLY — DO NOT IMPLEMENT IN TASK 7
+# DEAI-05: Condition Rule-Grammar Specification & Parser Foundation
 
-# DEAI-05: Condition Rule-Grammar Specification Draft
 **Project:** Event-Conditioned Data Pipeline Trigger and Dependency Orchestration Framework Using Python, Apache Kafka and Apache Airflow  
-**Status:** Non-Normative Design Proposal (Design Only — Not Implemented in Current Prototype)  
-**Target Milestone:** Semester VII / Milestone 3 (Advanced Dependency Orchestration)  
+**Status:** Parser, Kleene Three-Valued Evaluator & Config Integration Implemented (`src/engine/grammar/`); Generalized Runtime Dispatch Pending  
+**Target Milestone:** Semester VII (O1/O2 Foundation) & Capstone Extension  
 **Author:** DEAI-05 Project Team  
 **Date:** November 2026  
 
@@ -21,11 +20,13 @@ While `ALL` is mathematically sound and sufficient for standard multi-source ETL
 4. **Complex Nested Logic:** Multi-tier dependency expressions combining strict joins and alternatives, such as `(A AND B) OR (C AND D)`.
 5. **Negative Invalidation Gates:** Inhibitor conditions that prevent execution if a data-quality failure or blacklist update event was observed.
 
-### 1.2 Scope Boundary
-This specification documents the formal syntax, evaluation semantics, truth tables, validation rules, and future integration roadmap for an extensible condition grammar. 
+### 1.2 Scope Boundary & Current Implementation Status
+This specification documents the formal syntax, evaluation semantics, truth tables, validation rules, and integration roadmap for an extensible condition grammar.
 
 > [!IMPORTANT]
-> **Implementation Boundary:** This document is strictly an engineering design specification. In accordance with Task 7 constraints, no parser, AST class, lexer, or rule evaluation engine is implemented in the current prototype. The existing prototype retains `trigger_condition="ALL"` with 100% backward compatibility.
+> **Implementation Boundary:**
+> - **Implemented:** Tokenizer (`lexer.py`), immutable AST (`ast.py`), recursive-descent parser and static dataset validator (`parser.py`), `ERR_GRAM_001`–`ERR_GRAM_010` (`errors.py`), strong Kleene three-valued evaluator (`evaluator.py`, including `evaluate_rule`, `evaluate_config_rule`, and factual diagnostics), backward-compatible `PipelineConfig.condition_rule` / `config_loader.py` validation, AND `Orchestrator` / `evaluate_condition()` execution of the `ALL`-equivalent runtime subset (`ALL(...)`, single-dataset `d`, and non-duplicate `AND` conjunctions matching `required_datasets`). See [o1_engineering_contract.md](o1_engineering_contract.md).
+> - **Pending (Not Implemented):** Generalized runtime dispatch in `Orchestrator.process()` for `ANY`, `AT_LEAST`, `OR`, and `NOT` expressions, plus generalized witness/epoch trigger-key semantics. Unsupported runtime constructs remain rejected prior to storage mutation or dispatch while continuing to work in standalone `evaluate_config_rule()`.
 
 ---
 
@@ -244,6 +245,8 @@ The grammar parser and compiler must perform static semantic validation before p
 
 ## 8. Freshness and Versioning Considerations
 
+See [reports/event_time_freshness_contract.md](event_time_freshness_contract.md) and [reports/partition_state_contract.md](partition_state_contract.md) for the implemented per-dataset freshness-window specification (`freshness_windows_seconds`, strict timezone-aware UTC normalization, pre-mutation future-timestamp rejection, inclusive `0 <= age_seconds <= window_seconds` boundary, `MISSING` vs. `EXPIRED` vs. `FUTURE` diagnostics, and mapping expired/future data to `TruthValue.UNKNOWN` under $K_3$) and same-partition evaluation/scoping rules (`partition_mode="SAME_PARTITION"`, `(dataset_name, partition_key)` state keys).
+
 The condition grammar must integrate cleanly with DEAI-05's version ordering and replay protection invariants:
 
 1. **Version Alignment Policy:**
@@ -259,24 +262,31 @@ The condition grammar must integrate cleanly with DEAI-05's version ordering and
 
 ---
 
-## 9. Future Implementation Roadmap
+## 9. Implementation Architecture & Roadmap
 
-### 9.1 Architecture
-The future condition engine will be structured cleanly into four modular components under `src/engine/grammar/`:
-1. `lexer.py`: Regular expression-based tokenizer emitting `Token(type, value, line, column)`.
-2. `ast.py`: Immutable Abstract Syntax Tree dataclasses (`DatasetNode`, `AndNode`, `OrNode`, `NotNode`, `AtLeastNode`).
-3. `parser.py`: Recursive descent parser with operator-precedence climbing.
-4. `evaluator.py`: Visitor pattern implementation (`ConditionEvaluator(Visitor)`) accepting an AST and `StateStore`, returning `TruthValue.TRUE`, `TruthValue.FALSE`, or `TruthValue.UNKNOWN`.
+### 9.1 Implemented & Planned Modules under `src/engine/grammar/`
+The rule language module under `src/engine/grammar/` is structured cleanly into modular components:
+1. `errors.py` (**Implemented**): Structured exception hierarchy (`RuleGrammarError`, `RuleLexError`, `RuleSyntaxError`, `RuleValidationError`) and error codes `ERR_GRAM_001`–`ERR_GRAM_010` (extending the draft `001`–`008` table with `ERR_GRAM_009` for lexical/empty-rule errors and `ERR_GRAM_010` for max nesting-depth limits).
+2. `lexer.py` (**Implemented**): Deterministic standard-library tokenizer emitting `Token(type, value, line, column, position)` with case-sensitive uppercase keywords (`ALL`, `ANY`, `AT_LEAST`, `AND`, `OR`, `NOT`).
+3. `ast.py` (**Implemented**): Immutable AST dataclasses (`DatasetNode`, `AllNode`, `AnyNode`, `AtLeastNode`, `AndNode`, `OrNode`, `NotNode`) and `collect_datasets()`.
+4. `parser.py` (**Implemented**): Recursive-descent parser (`RuleParser`, `parse_rule()`, `validate_rule_datasets()`) enforcing `NOT > AND > OR` precedence, right-recursive chained unary `NOT` (clarifying `NOT NOT x`), flat `dataset_reference` arguments in `ALL`/`ANY`/`AT_LEAST`, `ERR_GRAM_003` rejection of non-positive integer thresholds (`0`), and configurable `max_depth` (`DEFAULT_MAX_DEPTH = 128`).
+5. `evaluator.py` (**Implemented**): Pure iterative strong Kleene ($K_3$) evaluator (`TruthValue`, `kleene_and`, `kleene_or`, `kleene_not`, `eval_all`, `eval_any`, `eval_at_least`, `evaluate_rule`, `dataset_state_to_truth_value`, `evaluate_config_rule`) producing immutable `RuleEvaluationResult` diagnostics without touching storage or run dispatch. Missing/absent dataset states map to `UNKNOWN`; `STATUS_READY` maps to `TRUE`; explicit failure states (`CORRUPTED`, `FAILED`) map to `FALSE`.
 
-### 9.2 Backward-Compatible Migration Path
-- In `PipelineConfig`:
-  - Retain `trigger_condition: str = "ALL"` as default.
-  - If `trigger_condition == "ALL"`, the orchestrator automatically builds an AST equivalent to `ALL(*required_datasets)`.
-  - Add optional field `condition_rule: Optional[str] = None`. When specified, `condition_rule` overrides `trigger_condition`.
-- All 277+ existing tests continue to execute against `trigger_condition="ALL"` without modification.
+### 9.2 Backward-Compatible Configuration Policy & Proposed Dispatch Contract
+- **Implemented Configuration Policy (`PipelineConfig` / `config_loader.py`):**
+  - Legacy configurations (`condition_rule=None`, `trigger_condition="ALL"`) load and execute identically to baseline.
+  - Optional `condition_rule` is parsed and validated against `required_datasets` at configuration construction/load time, storing the validated AST in `parsed_rule` and normalizing `trigger_condition="RULE"`.
+  - Specifying a conflicting legacy `trigger_condition` (such as `"ALL"` or `"ANY"`) alongside `condition_rule` fails configuration validation explicitly rather than silently falling back to legacy `ALL`.
+  - Passing a `condition_rule` configuration into legacy `evaluate_condition()` or `Orchestrator` raises `UnsupportedConditionError` before storage mutation or dispatch.
+- **Proposed Trigger-Identity & Dispatch Contract for Next Runtime Integration Task:**
+  1. **Satisfied Minimal Witness / Participating Versions (`ANY` & `AT_LEAST`):** A triggered run should record the canonical version map of the datasets that actually contributed `TRUE` to the satisfying evaluation (`participating_versions`), rather than hashing `"MISSING"` placeholders from uninvolved or optional branches, while excluding non-contributing `UNKNOWN` branches from trigger identity.
+  2. **Quorum & Multi-Arrival Idempotency:** For `AT_LEAST(k, ...)` or `ANY(...)`, trigger keys must distinguish: (a) *first satisfaction* for a batch/version epoch vs. (b) *subsequent arrival* of remaining `UNKNOWN` branches in the same version epoch so that late arrival of a 3rd dataset after an `AT_LEAST(2, ...)` trigger returns the existing logical run idempotently rather than spawning duplicate executions; new downstream epochs (`v2`) trigger only when the evaluated expression re-satisfies over advanced versions.
+  3. **`NOT` Eligibility & Invalidation:** Because missing datasets map to `UNKNOWN` and `NOT UNKNOWN == UNKNOWN`, negative guards (`NOT guard`) block execution when `guard=TRUE` (`FALSE`), remain waiting (`UNKNOWN`) while `guard` has never reported or is `MISSING`, and only satisfy (`TRUE`) when `guard` reaches an explicit non-active/cleared `FALSE` state (no trigger when state is merely absent).
+  4. **Crash Recovery Reconstruction:** Recovery from disk state + run registry must recompute both the three-valued evaluation over persisted `DatasetState` and match against `RunRegistry` entries storing `(rule_hash, satisfied_dataset_versions)` so late arrivals prior to recovery cannot produce duplicate triggers or lose pending dispatches.
 
 ### 9.3 Semester Milestone Scheduling
-- **Semester VII (Nov 3–6, Current):** Design specification and truth-table verification (`reports/condition_rule_grammar_draft.md`).
-- **Semester VII (Late November):** Lexer and AST parser unit test suite (offline AST validation without engine integration).
-- **Semester VIII (Capstone Phase 2):** Three-valued evaluator engine, Airflow DAG trigger integration, and Kafka event router.
+- **Semester VII (Nov 3–6):** Design specification and truth-table verification (`reports/condition_rule_grammar_draft.md`).
+- **Semester VII (Task 4):** Lexer, immutable AST, recursive-descent parser, and static dataset validation (`src/engine/grammar/`).
+- **Semester VII (Task 5 — Current):** Strong Kleene three-valued evaluator (`evaluator.py`), `PipelineConfig.condition_rule` / `config_loader.py` validation, and pre-dispatch `Orchestrator` safety guards.
+- **Semester VII Next / Capstone Extension:** Generalized `trigger_key` identity, runtime `Orchestrator.process()` wiring, freshness/partitions, Airflow DAG trigger integration, and Kafka event router.
 

@@ -141,6 +141,15 @@ def oracle_evaluate_all(
         and pipeline_name.
     """
     # 1. Resolve required datasets and pipeline name
+    if (
+        getattr(config_or_required, "freshness_windows_seconds", None)
+        or getattr(config_or_required, "condition_rule", None)
+        or getattr(config_or_required, "partition_mode", "UNPARTITIONED") != "UNPARTITIONED"
+    ):
+        raise ValueError(
+            "Independent oracle currently supports UNPARTITIONED ALL-only semantics "
+            "without freshness windows, partitions, or generalized condition_rule expressions."
+        )
     if hasattr(config_or_required, "required_datasets"):
         required: Set[str] = set(config_or_required.required_datasets)
         derived_name = getattr(config_or_required, "pipeline_name", "unnamed_pipeline")
@@ -273,6 +282,15 @@ def oracle_evaluate_workload(
     Returns:
         An ``OracleTraceResult`` containing the expected runs and final state.
     """
+    if (
+        getattr(config_or_required, "freshness_windows_seconds", None)
+        or getattr(config_or_required, "condition_rule", None)
+        or getattr(config_or_required, "partition_mode", "UNPARTITIONED") != "UNPARTITIONED"
+    ):
+        raise ValueError(
+            "Independent oracle currently supports UNPARTITIONED ALL-only workloads "
+            "without freshness windows, partitions, or generalized condition_rule expressions."
+        )
     if hasattr(config_or_required, "required_datasets"):
         required = set(config_or_required.required_datasets)
         derived_name = getattr(config_or_required, "pipeline_name", "unnamed_pipeline")

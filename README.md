@@ -445,19 +445,21 @@ Across 30 deterministic trials per condition:
 
 ---
 
-## 7f. Condition Rule-Grammar Specification Draft (Task 7)
+## 7f. Condition Rule Language, Evaluator, Freshness, Partitions & O1 Contract
 
-Documented in Task 7 (November 2026). To address realistic pipeline patterns beyond the initial `trigger_condition="ALL"` prototype (such as optional feeds, quorums, and branching ingestions), a comprehensive formal design specification has been established in [reports/condition_rule_grammar_draft.md](reports/condition_rule_grammar_draft.md).
+Documented in [reports/o1_engineering_contract.md](reports/o1_engineering_contract.md), [reports/condition_rule_grammar_draft.md](reports/condition_rule_grammar_draft.md), [reports/event_time_freshness_contract.md](reports/event_time_freshness_contract.md), and [reports/partition_state_contract.md](reports/partition_state_contract.md):
 
 > [!NOTE]
-> **PROPOSED DESIGN ONLY:** The condition rule-grammar specification is non-normative design documentation for Semester VII / Milestone 3. The current prototype codebase retains `trigger_condition="ALL"` with 100% backward compatibility preserved.
+> **RUNTIME SUBSET VS. GENERALIZED DISPATCH BOUNDARY:**
+> - **Implemented:** Rule tokenizer, immutable AST, recursive-descent parser, static validation (`ERR_GRAM_001`–`ERR_GRAM_010`), strong Kleene three-valued evaluator (`evaluator.py`), freshness windows (`freshness.py`), same-partition state/ordering/recovery (`partition_mode="SAME_PARTITION"`), and `Orchestrator` runtime execution of `ALL`-equivalent `condition_rule` expressions (`ALL(required...)`, single-dataset `d`, non-duplicate `d1 AND ... AND dn` matching `required_datasets`).
+> - **Pending:** Generalized runtime dispatch and witness/epoch trigger keys for `ANY`, `AT_LEAST`, `OR`, and `NOT` (still supported in standalone `evaluate_config_rule()`, explicitly rejected in `Orchestrator` prior to storage mutation), cross-partition joins, Kafka/Airflow/PostgreSQL integrations, and non-code O1 governance/lineage evidence; Objective O1 is **not yet claimed fully complete**.
 
-Key aspects of the specification include:
-- **EBNF Grammar:** Formal recursive descent grammar supporting dataset references, boolean operators (`AND`, `OR`, `NOT`), grouping parentheses, and combinators (`ALL`, `ANY`, `AT_LEAST(k, d1, ..., dn)`).
-- **Kleene Three-Valued Logic ($K_3$):** Strict three-valued semantics (`TRUE`, `FALSE`, `UNKNOWN`) ensuring that unarrived dependencies (`STATUS_MISSING`) evaluate to `UNKNOWN` rather than `FALSE`, preventing premature triggers under `NOT` expressions.
-- **Reference Workload Examples:** Explicit traces for `movie_analytics` scenarios including strict joins (`ratings AND users`), alternative paths (`(ratings AND users) OR watch_history`), and quorum fan-ins (`AT_LEAST(2, ratings, users, watch_history)`).
-- **Static Semantic Validation:** Catalog of 8 compile-time validation error codes (unknown datasets, empty parameter lists, invalid threshold $k$, mismatched parentheses).
-- **Evolution Roadmap:** Architecture plan detailing tokenizer, AST dataclasses, and visitor-pattern evaluator for Milestone 3 implementation.
+Key aspects implemented and tested include:
+- **EBNF Grammar & Recursive-Descent Parser:** Deterministic tokenizer and parser supporting dataset references, Boolean operators (`NOT > AND > OR`, with chained unary `NOT`), grouping parentheses, and flat combinators (`ALL`, `ANY`, `AT_LEAST(k, d1, ..., dn)`).
+- **Strong Kleene Three-Valued Evaluator ($K_3$):** Pure iterative AST evaluator (`TruthValue.TRUE`, `TruthValue.FALSE`, `TruthValue.UNKNOWN`) covering 9-row `AND`, 9-row `OR`, 3-row `NOT`, `ALL`, `ANY`, and quorum `AT_LEAST(k, ...)`, mapping missing and expired datasets to `UNKNOWN` rather than `FALSE` and returning structured dependency diagnostics.
+- **Freshness Windows & Event-Time Semantics ([reports/event_time_freshness_contract.md](reports/event_time_freshness_contract.md)):** Optional per-dataset `freshness_windows_seconds` in configs with strict timezone-aware UTC normalization, deterministic clock injection (`clock` / `evaluation_time`), pre-mutation rejection of invalid/future incoming events, inclusive `0 <= age_seconds <= window_seconds` readiness checks integrated into both `ALL` orchestration (`PipelineDecision.expired_datasets` / `future_datasets`) and `evaluate_config_rule()`, plus startup recovery protection preserving existing `PENDING` runs while blocking new run creation from expired snapshots.
+- **Partition-Aware Event-State & Ordering ([reports/partition_state_contract.md](reports/partition_state_contract.md)):** Optional `partition_mode` (`"UNPARTITIONED"` default or `"SAME_PARTITION"`) with explicit `partition_key` on `DatasetEvent`, `DatasetState`, `LogicalRun`, `PipelineDecision`, and `RuleEvaluationResult`; unambiguous tuple-keyed state storage (`(dataset_name, partition_key)`); independent per-partition sequence tracking allowing older-partition backfills without cross-partition interference; deterministic per-partition trigger keys and startup recovery; and single-partition slicing in `evaluate_config_rule()`.
+- **Backward-Compatible Configuration Integration:** Optional `condition_rule`, `freshness_windows_seconds`, and `partition_mode` fields in JSON configs and `PipelineConfig` (validated at load/construction time against `required_datasets`, rejecting legacy `"ALL"` + `condition_rule` conflicts), with strict runtime guards preserving legacy unpartitioned `ALL` orchestration and the O2 benchmark/oracle baseline (which reject freshness/partitioned configs explicitly).
 
 ---
 
