@@ -255,24 +255,29 @@ Each `DatasetState` now also persists:
 ### Decision Logic (per event)
 
 ```
-1. event_id match?             → DUPLICATE_EVENT
-2. sequence present?
-   incoming < accepted         → STALE_EVENT
-   incoming == accepted, same version → DUPLICATE_EVENT
-   incoming == accepted, diff version → STALE_EVENT (conflict)
-   incoming > accepted         → accept (advance)
-3. sequence absent (legacy)?   → version-equality duplicate check (original behaviour)
+1. event_id match?                 → DUPLICATE_EVENT
+2. accepted_sequence established?
+   incoming sequence is None       → STALE_EVENT (mixed-sequence protection)
+   incoming < accepted             → STALE_EVENT
+   incoming == accepted, same ver  → DUPLICATE_EVENT
+   incoming == accepted, diff ver  → STALE_EVENT (conflict)
+   incoming > accepted             → accept (advance)
+3. accepted_sequence is None:
+   incoming sequence != None       → accept (establish sequence boundary)
+   incoming sequence is None       → version-equality duplicate check (legacy fallback)
 ```
 
 ### Backward Compatibility
 
 - All existing code that creates `DatasetEvent("name", "version", "timestamp")` positionally continues to work unchanged.
 - JSON state files written before Task 2 (without `accepted_sequence` / `last_event_id`) load safely with both fields defaulting to `None`.
-- Events with `sequence=None` fall back to the original version-string equality duplicate check.
+- Purely legacy streams (`sequence=None` throughout) fall back to the original version-string equality duplicate check; once a sequenced event is accepted, an explicit sequence boundary prevents unsequenced updates from regressing state.
 
 ### Known Limitation
 
-Sequence numbers are single-process counters. There is no distributed coordination of sequence numbers across multiple orchestrator processes or Kafka partitions. Exactly-once guarantees in a distributed setting remain a future objective (Kafka integration, O4).
+Sequence numbers are single-process counters. There is no distributed coordination of sequence numbers across multiple orchestrator processes or Kafka partitions. Exactly-once guarantees in a distributed setting remain a future objective (Kafka integration, O4). Additionally, legacy-only unsequenced streams (`sequence=None` without prior sequence tracking) still cannot distinguish older arbitrary version strings from newer ones.
+
+*Parity, Isolation & Run Uniqueness Notes (Semester VII Tasks 2–3):* Both `Orchestrator` and `PollingBaseline` share `classify_event_against_state()` for identical event acceptance semantics, return defensive deep-copied snapshots from `.states` (preventing external state mutation), route state persistence strictly through `StorageBackend.save_state()`, and `RunRegistry.create_run()` enforces single-process uniqueness per `trigger_key`. Historical `reports/benchmark_results.json` and `reports/o2_tradeoff_report.md` predate Tasks 1–3 and should be regenerated in a dedicated later reconciliation task.
 
 ---
 
@@ -304,10 +309,10 @@ The orchestrator now implements a three-part recovery protocol:
    - The trigger adapter (`trigger_pipeline`) is then invoked, passing `run_id` as the downstream idempotency key.
    - Upon successful adapter completion, the run's status transitions to `TRIGGERED` and is atomically updated in the registry.
 
-3. **Automatic Restart Reconciliation:**
-   - On orchestrator initialization (`Orchestrator.__init__`), `reconcile_pending_runs()` scans the run registry for any runs left in `PENDING` status from an unhandled process termination.
-   - It re-invokes the trigger adapter using the original `run_id` as the idempotency key and transitions the run to `TRIGGERED`.
-   - No duplicate run IDs or duplicate records are created.
+3. **Automatic Restart Reconciliation (Local Recovery):**
+   - On orchestrator initialization (`Orchestrator.__init__`), `reconcile_pending_runs()` scans the run registry for any runs left in `PENDING` status **and** evaluates persisted `ALL`-only state for any eligible trigger key missing a logical run (creating it as `PENDING` before dispatch and marking `TRIGGERED` on success)—recovering without requiring event redelivery.
+   - Failures during startup recovery are logged via Python's `logging` module (`ERROR`) and exposed via `Orchestrator.startup_recovery_results` (`StartupRecoveryRecord`), leaving affected runs in `PENDING` status for retry rather than silently dropping errors.
+   - No duplicate run IDs or duplicate records are created across repeated restarts. *(Note: this verifies local recovery against the simulated adapter and does not claim external exactly-once execution or complete official NT-3 compliance.)*
 
 4. **Fault-Isolation Guards:**
    - **Stale Event Protection:** Stale events (`sequence < accepted_sequence`) are rejected with `STALE_EVENT` before duplicate or recovery evaluation; they never trigger recovery or obsolete runs.

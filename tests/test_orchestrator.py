@@ -606,13 +606,15 @@ class TestSimulatedPipelineTrigger(unittest.TestCase):
             r3 = orch1.process(make_event("ratings", "v1"))
             self.assertEqual(r3.pipeline_trigger_result, "SIMULATED_PIPELINE_TRIGGER")
             
-            # Restart or just reset memory to test idempotency
+            # Simulate state having users MISSING on disk while the (v1, v1, v1) run
+            # already exists in RunRegistry, then restart and re-advance users to v1.
+            from src.engine.state_store import save_state
+            from src.models.dataset_state import DatasetState
+            reset_states = orch1.states
+            reset_states["users"] = DatasetState(dataset_name="users", status=STATUS_MISSING)
+            save_state("movie_analytics", reset_states, state_dir)
+
             orch2 = Orchestrator(_movie_config(), state_dir)
-            # Re-apply the same versions but say the event came again.
-            # Reset both version and accepted_sequence so the sequence-aware
-            # ordering check also treats the incoming v1 event as an advancement.
-            orch2.states["users"].version = "vold"
-            orch2.states["users"].accepted_sequence = None
             r_retrigger = orch2.process(make_event("users", "v1"))
             self.assertEqual(r_retrigger.outcome, OUTCOME_TRIGGERED)
             self.assertFalse(r_retrigger.run_was_new)
@@ -631,6 +633,38 @@ class TestSimulatedPipelineTrigger(unittest.TestCase):
             self.assertEqual(r4.outcome, OUTCOME_TRIGGERED)
             self.assertTrue(r4.run_was_new)
             self.assertEqual(r4.pipeline_trigger_result, "SIMULATED_PIPELINE_TRIGGER")
+
+
+class TestOrchestratorStateIsolation(unittest.TestCase):
+    """External callers must not be able to mutate internal or persisted orchestrator state."""
+
+    def test_mutating_returned_states_snapshot_does_not_affect_orchestrator(self) -> None:
+        with _TmpDir() as state_dir:
+            orch = Orchestrator(_movie_config(), state_dir)
+            orch.process(make_event("users", "v1", sequence=1))
+            r_partial = orch.process(make_event("watch_history", "v1", sequence=1))
+
+            # Mutate returned dict, nested DatasetState, and decision snapshot
+            leaked_view = orch.states
+            leaked_view["users"].version = "TAMPERED"
+            leaked_view["users"].accepted_sequence = None
+            leaked_view["ratings"] = leaked_view["users"]
+            r_partial.decision.dataset_snapshot["users"].version = "TAMPERED_DECISION"
+
+            # Internal orchestrator state must remain intact
+            self.assertEqual(orch.states["users"].version, "v1")
+            self.assertEqual(orch.states["users"].accepted_sequence, 1)
+            self.assertEqual(orch.states["ratings"].status, STATUS_MISSING)
+
+            # Replaying users v1 must still be detected as duplicate, not advancement
+            dup = orch.process(make_event("users", "v1", sequence=1))
+            self.assertEqual(dup.outcome, OUTCOME_DUPLICATE_EVENT)
+
+            # Reloading from disk must still reflect clean state
+            orch_reloaded = Orchestrator(_movie_config(), state_dir)
+            self.assertEqual(orch_reloaded.states["users"].version, "v1")
+            self.assertEqual(orch_reloaded.states["ratings"].status, STATUS_MISSING)
+
 
 if __name__ == "__main__":
     unittest.main()

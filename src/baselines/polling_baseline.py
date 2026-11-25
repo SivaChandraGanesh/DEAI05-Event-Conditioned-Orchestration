@@ -32,7 +32,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 import uuid
 
 from src.adapters.event_simulator import make_event
-from src.engine.orchestrator import Orchestrator
+from src.engine.orchestrator import Orchestrator, classify_event_against_state
 from src.engine.run_registry import build_trigger_key
 from src.engine.storage import StorageBackend, JsonFileStorage, InMemoryStorage
 from src.models.dataset_event import DatasetEvent
@@ -244,7 +244,7 @@ class PollingBaseline:
             self._triggered_keys = set()
             self._triggers = []
 
-        self._seen_events: Set[Tuple[str, str]] = set()
+        self._consumed_occurrences: Dict[Tuple[float, str, str, str, Optional[int]], int] = {}
         self._poll_count: int = 0
         self._eval_count: int = 0
 
@@ -258,7 +258,11 @@ class PollingBaseline:
 
     @property
     def states(self) -> Dict[str, DatasetState]:
-        return dict(self._states)
+        """A defensive deep-copied snapshot of current dataset states."""
+        return {
+            k: DatasetState.from_dict(v.to_dict())
+            for k, v in self._states.items()
+        }
 
     @property
     def storage(self) -> Optional[StorageBackend]:
@@ -311,34 +315,39 @@ class PollingBaseline:
         self.set_time(current_time)
         self._poll_count += 1
 
-        # 1. Ingest all events that arrived at or before current_time
+        # 1. Ingest all newly arrived events (at or before current_time) in chronological order
         state_changed = False
-        for te in available_events:
-            if te.time <= current_time:
-                key = (te.dataset_name, te.version)
-                if key not in self._seen_events:
-                    self._seen_events.add(key)
-                    if te.dataset_name in self._config.required_datasets:
-                        current = self._states.get(te.dataset_name)
-                        # Reject stale events if sequence is lower than accepted
-                        is_stale = False
-                        if (
-                            te.event.sequence is not None
-                            and current is not None
-                            and current.accepted_sequence is not None
-                        ):
-                            if te.event.sequence < current.accepted_sequence:
-                                is_stale = True
+        arrived = sorted(
+            (te for te in available_events if te.time <= current_time),
+            key=lambda te: te.time,
+        )
+        seen_in_tick: Dict[Tuple[float, str, str, str, Optional[int]], int] = {}
+        for te in arrived:
+            sig = (
+                te.time,
+                te.dataset_name,
+                te.version,
+                te.event.event_id,
+                te.event.sequence,
+            )
+            occ = seen_in_tick.get(sig, 0)
+            seen_in_tick[sig] = occ + 1
+            if occ < self._consumed_occurrences.get(sig, 0):
+                continue
+            self._consumed_occurrences[sig] = occ + 1
 
-                        if not is_stale:
-                            self._states[te.dataset_name] = DatasetState(
-                                dataset_name=te.dataset_name,
-                                status=STATUS_READY,
-                                version=te.version,
-                                last_updated=te.event.timestamp,
-                                accepted_sequence=te.event.sequence,
-                            )
-                            state_changed = True
+            if te.dataset_name in self._config.required_datasets:
+                current = self._states.get(te.dataset_name)
+                if classify_event_against_state(te.event, current) == "ACCEPT":
+                    self._states[te.dataset_name] = DatasetState(
+                        dataset_name=te.dataset_name,
+                        status=STATUS_READY,
+                        version=te.version,
+                        last_updated=te.event.timestamp,
+                        accepted_sequence=te.event.sequence,
+                        last_event_id=te.event.event_id if te.event.event_id else None,
+                    )
+                    state_changed = True
 
         # Persist updated state if storage is provided and state actually changed
         if state_changed and self._storage is not None:
@@ -583,7 +592,7 @@ class EventDrivenBaseline:
             poll_count=0,
             eval_count=self._eval_count,
             missing_datasets=tuple(missing),
-            final_states=dict(self._orchestrator.states),
+            final_states=self._orchestrator.states,
             processing_latencies_ms=latencies,
         )
 

@@ -212,11 +212,11 @@ class JsonFileStorage(StorageBackend):
         pipeline_name: str,
         required_datasets: Optional[Iterable[str]] = None,
     ) -> Dict[str, DatasetState]:
-        self._stats["state_reads"] += 1
         state_file = self._state_file_path(pipeline_name)
         req = set(required_datasets) if required_datasets is not None else set()
 
         if not state_file.exists():
+            self._stats["state_reads"] += 1
             return {
                 name: DatasetState(dataset_name=name, status=STATUS_MISSING)
                 for name in req
@@ -245,6 +245,7 @@ class JsonFileStorage(StorageBackend):
             if name not in states:
                 states[name] = DatasetState(dataset_name=name, status=STATUS_MISSING)
 
+        self._stats["state_reads"] += 1
         return states
 
     def save_state(
@@ -252,7 +253,6 @@ class JsonFileStorage(StorageBackend):
         pipeline_name: str,
         states: Dict[str, DatasetState],
     ) -> None:
-        self._stats["state_writes"] += 1
         self._state_dir.mkdir(parents=True, exist_ok=True)
         state_file = self._state_file_path(pipeline_name)
 
@@ -290,15 +290,17 @@ class JsonFileStorage(StorageBackend):
                 f"Cannot write state file '{state_file}': {exc}"
             ) from exc
 
+        self._stats["state_writes"] += 1
+
     def load_runs(
         self,
         pipeline_name: str,
     ) -> Tuple[List[LogicalRun], Dict[str, str]]:
-        self._stats["run_reads"] += 1
         self._state_dir.mkdir(parents=True, exist_ok=True)
         runs_file = self._runs_file_path(pipeline_name)
 
         if not runs_file.exists():
+            self._stats["run_reads"] += 1
             return [], {}
 
         try:
@@ -324,6 +326,7 @@ class JsonFileStorage(StorageBackend):
             if trigger_key:
                 index[trigger_key] = run.run_id
 
+        self._stats["run_reads"] += 1
         return runs, index
 
     def save_runs(
@@ -332,7 +335,6 @@ class JsonFileStorage(StorageBackend):
         runs: List[LogicalRun],
         index: Dict[str, str],
     ) -> None:
-        self._stats["run_writes"] += 1
         self._state_dir.mkdir(parents=True, exist_ok=True)
         runs_file = self._runs_file_path(pipeline_name)
 
@@ -373,6 +375,8 @@ class JsonFileStorage(StorageBackend):
             raise RunRegistryError(
                 f"Cannot write run registry '{runs_file}': {exc}"
             ) from exc
+
+        self._stats["run_writes"] += 1
 
 
 # ---------------------------------------------------------------------------

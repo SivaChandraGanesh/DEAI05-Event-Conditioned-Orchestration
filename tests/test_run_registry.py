@@ -12,6 +12,7 @@ from pathlib import Path
 
 from src.engine.run_registry import RunRegistry, RunRegistryError, build_trigger_key
 from src.models.dataset_state import DatasetState, STATUS_READY, STATUS_MISSING
+from src.models.logical_run import RUN_STATUS_PENDING, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PipelineConfig
 
 
@@ -268,6 +269,119 @@ class TestAtomicRunRegistryPersistence(unittest.TestCase):
             # Confirm temporary files were cleaned up
             tmp_files = list(state_dir.glob("*.tmp"))
             self.assertEqual(tmp_files, [])
+
+
+class TestRunRegistryUniqueness(unittest.TestCase):
+    """Regression tests enforcing single-process logical run uniqueness and safe persistence."""
+
+    def test_repeated_create_run_same_key_returns_existing_without_duplicate(self) -> None:
+        config = _cfg()
+        states = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        key = build_trigger_key(config, states)
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg.create_run(key, config, states, status=RUN_STATUS_TRIGGERED)
+            r2 = reg.create_run(key, config, states, status=RUN_STATUS_TRIGGERED)
+
+            self.assertEqual(r2.run_id, r1.run_id)
+            self.assertEqual(len(reg.all_runs), 1)
+
+    def test_repeated_create_run_preserves_pending_run_id_and_status(self) -> None:
+        config = _cfg()
+        states = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        key = build_trigger_key(config, states)
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg.create_run(key, config, states, status=RUN_STATUS_PENDING)
+            r2 = reg.create_run(key, config, states, status=RUN_STATUS_PENDING)
+
+            self.assertEqual(r2.run_id, r1.run_id)
+            self.assertEqual(r2.status, RUN_STATUS_PENDING)
+            self.assertEqual(r2.trigger_versions, r1.trigger_versions)
+            self.assertEqual(len(reg.all_runs), 1)
+
+    def test_repeated_create_run_does_not_reset_triggered_to_pending(self) -> None:
+        config = _cfg()
+        states = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        key = build_trigger_key(config, states)
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg.create_run(key, config, states, status=RUN_STATUS_TRIGGERED)
+            r2 = reg.create_run(key, config, states, status=RUN_STATUS_PENDING)
+
+            self.assertEqual(r2.run_id, r1.run_id)
+            self.assertEqual(r2.status, RUN_STATUS_TRIGGERED)
+            self.assertEqual(reg.all_runs[0].status, RUN_STATUS_TRIGGERED)
+
+    def test_create_run_conflicting_metadata_raises_error(self) -> None:
+        config = _cfg()
+        states_v1 = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        states_v2 = {"ds_a": _ready("ds_a", "v2"), "ds_b": _ready("ds_b", "v1")}
+        key = build_trigger_key(config, states_v1)
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg.create_run(key, config, states_v1, status=RUN_STATUS_TRIGGERED)
+
+            # Supplying conflicting version metadata under the same trigger key must raise
+            with self.assertRaises((RunRegistryError, ValueError)):
+                reg.create_run(key, config, states_v2, status=RUN_STATUS_TRIGGERED)
+
+            # Supplying a different pipeline_name under the same trigger key must raise
+            other_cfg = _cfg(name="other_pipeline")
+            with self.assertRaises((RunRegistryError, ValueError)):
+                reg.create_run(key, other_cfg, states_v1, status=RUN_STATUS_TRIGGERED)
+
+            # Existing run remains untouched
+            self.assertEqual(len(reg.all_runs), 1)
+            self.assertEqual(reg.all_runs[0].run_id, r1.run_id)
+            self.assertEqual(reg.all_runs[0].trigger_versions, {"ds_a": "v1", "ds_b": "v1"})
+
+    def test_duplicate_prevention_persists_across_reopen(self) -> None:
+        config = _cfg()
+        states = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        key = build_trigger_key(config, states)
+
+        with _TmpDir() as state_dir:
+            reg1 = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg1.create_run(key, config, states, status=RUN_STATUS_TRIGGERED)
+
+            reg2 = RunRegistry(config.pipeline_name, state_dir)
+            r2 = reg2.create_run(key, config, states, status=RUN_STATUS_PENDING)
+
+            self.assertEqual(r2.run_id, r1.run_id)
+            self.assertEqual(r2.status, RUN_STATUS_TRIGGERED)
+            self.assertEqual(len(reg2.all_runs), 1)
+
+    def test_failed_save_does_not_corrupt_in_memory_registry(self) -> None:
+        config = _cfg()
+        states1 = {"ds_a": _ready("ds_a", "v1"), "ds_b": _ready("ds_b", "v1")}
+        states2 = {"ds_a": _ready("ds_a", "v2"), "ds_b": _ready("ds_b", "v1")}
+        key1 = build_trigger_key(config, states1)
+        key2 = build_trigger_key(config, states2)
+
+        with _TmpDir() as state_dir:
+            reg = RunRegistry(config.pipeline_name, state_dir)
+            r1 = reg.create_run(key1, config, states1, status=RUN_STATUS_TRIGGERED)
+
+            from unittest.mock import patch
+            with patch("os.replace", side_effect=OSError("Simulated disk failure")):
+                with self.assertRaises(RunRegistryError):
+                    reg.create_run(key2, config, states2, status=RUN_STATUS_PENDING)
+
+            # In-memory registry must remain consistent with disk
+            self.assertEqual(len(reg.all_runs), 1)
+            self.assertEqual(reg.all_runs[0].run_id, r1.run_id)
+            self.assertIsNone(reg.find_run(key2))
+
+            # Subsequent update failure must also preserve in-memory status
+            with patch("os.replace", side_effect=OSError("Simulated disk failure")):
+                with self.assertRaises(RunRegistryError):
+                    reg.update_run_status(r1.run_id, RUN_STATUS_PENDING)
+            self.assertEqual(reg.all_runs[0].status, RUN_STATUS_TRIGGERED)
 
 
 if __name__ == "__main__":

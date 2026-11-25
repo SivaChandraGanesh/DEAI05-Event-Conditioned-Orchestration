@@ -297,9 +297,10 @@ def oracle_evaluate_workload(
             continue
 
         version = getattr(ev, "version", "")
-        seq = getattr(ev, "sequence", None)
-        if seq is None and version:
-            seq = _oracle_parse_sequence(version)
+        if hasattr(ev, "sequence"):
+            seq = getattr(ev, "sequence")
+        else:
+            seq = _oracle_parse_sequence(version) if version else None
 
         ev_id = getattr(ev, "event_id", "")
         if not ev_id:
@@ -310,26 +311,26 @@ def oracle_evaluate_workload(
         if ev_id and ev_id in seen_event_ids:
             continue
 
-        # 2. Sequence Monotonicity & Staleness
+        # 2. Sequence Monotonicity, Mixed-Sequence Guard & Staleness
         curr = accepted_states.get(ds_name)
         if curr is not None:
             curr_seq = curr.get("sequence")
             curr_ver = curr.get("version")
 
-            if seq is not None and curr_seq is not None:
+            if curr_seq is not None:
+                if seq is None:
+                    # Rule A: unsequenced event cannot overwrite sequence-ordered state
+                    continue
                 if seq < curr_seq:
-                    # Stale: older sequence number
+                    # Rule B: older sequence number
                     continue
                 if seq == curr_seq:
-                    if version == curr_ver:
-                        # Replay of identical version
-                        continue
-                    else:
-                        # Same sequence but conflicting version: reject as stale
-                        continue
-            elif curr_ver == version:
-                # Legacy duplicate check
+                    # Rule C/D: equal sequence (replay or conflict)
+                    continue
+            elif seq is None and curr_ver == version:
+                # Rule F: Legacy unsequenced duplicate check
                 continue
+            # Otherwise: Rule E (seq > curr_seq) or Rule G (unsequenced -> sequenced transition)
 
         # 3. Accept Event
         seen_event_ids.add(ev_id)

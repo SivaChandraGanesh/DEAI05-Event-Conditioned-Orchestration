@@ -17,8 +17,9 @@ from unittest.mock import patch
 from src.adapters.event_simulator import make_event
 from src.engine.config_loader import load_pipeline_config
 from src.engine.orchestrator import Orchestrator
-from src.engine.run_registry import RunRegistryError
+from src.engine.run_registry import RunRegistry, RunRegistryError
 from src.models.dataset_state import STATUS_READY
+from src.models.logical_run import RUN_STATUS_TRIGGERED
 from src.models.process_result import (
     OUTCOME_BLOCKED,
     OUTCOME_DUPLICATE_EVENT,
@@ -113,6 +114,9 @@ class TestVersionOrderingAndCrashBugs(unittest.TestCase):
             with self.assertRaises(RunRegistryError):
                 orch1.process(make_event("transactions", "v1"))
 
+        # Before restart recovery, 0 runs exist on disk due to the crash
+        self.assertEqual(len(RunRegistry(self.config.pipeline_name, self.state_dir).all_runs), 0)
+
         # Recreate orchestrator with the exact same state directory
         orch2 = Orchestrator(self.config, self.state_dir)
 
@@ -121,25 +125,18 @@ class TestVersionOrderingAndCrashBugs(unittest.TestCase):
         self.assertTrue(orch2.states["accounts"].is_ready())
         self.assertTrue(orch2.states["transactions"].is_ready())
 
-        # No run was recorded yet due to the crash
-        self.assertEqual(len(orch2.run_registry.all_runs), 0)
-
-        # A replay or arrival of transactions v1 should successfully create the run
-        # without being blocked or creating duplicates
-        # Note: If transactions v1 is treated as duplicate event, process() returns DUPLICATE_EVENT
-        # But because condition is satisfied and no run exists, a recovery invocation or re-evaluation
-        # should produce the required run.
-        trigger_key = orch2.run_registry.find_run(
-            orch2.config.pipeline_name
-        )
-        self.assertIsNone(trigger_key)
-
-        # When the producer redelivers transactions v1 or an evaluation is triggered:
-        r_recover = orch2.process(make_event("transactions", "v1"))
-        
-        # Verify run is recovered
+        # Startup recovery already created and triggered the missing logical run
         self.assertEqual(len(orch2.run_registry.all_runs), 1)
-        self.assertIsNotNone(orch2.run_registry.all_runs[0].run_id)
+        self.assertEqual(orch2.run_registry.all_runs[0].status, RUN_STATUS_TRIGGERED)
+        recovered_run_id = orch2.run_registry.all_runs[0].run_id
+
+        # When the producer redelivers transactions v1 later, it must be deduplicated cleanly
+        r_recover = orch2.process(make_event("transactions", "v1"))
+
+        self.assertEqual(r_recover.outcome, OUTCOME_DUPLICATE_EVENT)
+        self.assertFalse(r_recover.run_was_new)
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        self.assertEqual(orch2.run_registry.all_runs[0].run_id, recovered_run_id)
 
 
 if __name__ == "__main__":
