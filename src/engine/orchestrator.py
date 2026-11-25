@@ -57,6 +57,8 @@ What is NOT done here
 - ANY / quorum / nested conditions (future)
 """
 
+from dataclasses import dataclass
+import logging
 from pathlib import Path
 import time
 from typing import Dict, List, Optional
@@ -64,7 +66,6 @@ from typing import Dict, List, Optional
 from src.adapters.pipeline_trigger import trigger_pipeline
 from src.engine.condition_engine import evaluate_condition
 from src.engine.run_registry import RunRegistry, build_trigger_key
-from src.engine.state_store import initialize_state, save_state
 from src.engine.storage import StorageBackend, JsonFileStorage
 from src.models.dataset_event import DatasetEvent
 from src.models.dataset_state import DatasetState, STATUS_READY
@@ -78,6 +79,71 @@ from src.models.process_result import (
     OUTCOME_BLOCKED,
     OUTCOME_TRIGGERED,
 )
+
+
+logger = logging.getLogger(__name__)
+
+RECOVERY_STATUS_RECOVERED: str = "RECOVERED"
+RECOVERY_STATUS_FAILED: str = "FAILED"
+RECOVERY_KIND_PENDING_RUN: str = "PENDING_RUN"
+RECOVERY_KIND_MISSING_RUN: str = "MISSING_RUN"
+
+
+@dataclass(frozen=True)
+class StartupRecoveryRecord:
+    """Structured diagnostic record describing a startup recovery attempt."""
+
+    status: str
+    recovery_kind: str
+    trigger_key: str
+    run_id: Optional[str] = None
+    error: Optional[str] = None
+    trigger_result: Optional[str] = None
+
+
+def classify_event_against_state(
+    event: DatasetEvent, existing: Optional[DatasetState]
+) -> str:
+    """Classify an incoming DatasetEvent against the current accepted DatasetState.
+
+    Mixed-sequence safety contract:
+    - Exact event_id replay returns OUTCOME_DUPLICATE_EVENT.
+    - Once accepted_sequence is established, any unsequenced event (sequence=None)
+      is rejected as OUTCOME_STALE_EVENT without overwriting ordered state.
+    - Lower sequence or equal-sequence conflicting version returns OUTCOME_STALE_EVENT;
+      equal sequence with matching version returns OUTCOME_DUPLICATE_EVENT;
+      strictly higher sequence returns "ACCEPT".
+    - Transitioning from legacy unsequenced state (accepted_sequence=None) to a
+      sequenced event (sequence!=None) returns "ACCEPT" to establish an explicit
+      sequence-tracking boundary.
+    - Purely legacy unsequenced streams retain version-equality duplicate checking.
+    """
+    if (
+        event.event_id
+        and existing is not None
+        and existing.last_event_id is not None
+        and event.event_id == existing.last_event_id
+    ):
+        return OUTCOME_DUPLICATE_EVENT
+
+    if existing is not None and existing.accepted_sequence is not None:
+        if event.sequence is None:
+            return OUTCOME_STALE_EVENT
+        if event.sequence < existing.accepted_sequence:
+            return OUTCOME_STALE_EVENT
+        if event.sequence == existing.accepted_sequence:
+            if event.version == existing.version:
+                return OUTCOME_DUPLICATE_EVENT
+            return OUTCOME_STALE_EVENT
+        return "ACCEPT"
+
+    if event.sequence is not None:
+        return "ACCEPT"
+
+    if existing is not None and existing.is_ready() and existing.version == event.version:
+        return OUTCOME_DUPLICATE_EVENT
+
+    return "ACCEPT"
 
 
 class UnknownDatasetError(ValueError):
@@ -126,7 +192,8 @@ class Orchestrator:
             state_dir=self._state_dir,
             storage=self._storage,
         )
-        # Reconcile any runs left in PENDING status from a prior crash.
+        self._startup_recovery_results: List[StartupRecoveryRecord] = []
+        # Reconcile any PENDING runs or missing runs for satisfied persisted state.
         self.reconcile_pending_runs()
 
     # ------------------------------------------------------------------
@@ -140,8 +207,11 @@ class Orchestrator:
 
     @property
     def states(self) -> Dict[str, DatasetState]:
-        """A live view of the current dataset states (not a copy)."""
-        return self._states
+        """A defensive deep-copied snapshot of the current dataset states."""
+        return {
+            k: DatasetState.from_dict(v.to_dict())
+            for k, v in self._states.items()
+        }
 
     @property
     def run_registry(self) -> RunRegistry:
@@ -158,29 +228,137 @@ class Orchestrator:
         """The state directory, if disk-backed."""
         return self._state_dir
 
-    def reconcile_pending_runs(self, raise_on_error: bool = False) -> List[LogicalRun]:
-        """Reconcile any runs left in PENDING status from a previous crash.
+    @property
+    def startup_recovery_results(self) -> List[StartupRecoveryRecord]:
+        """Structured diagnostic records from the latest reconciliation pass."""
+        return list(self._startup_recovery_results)
 
-        Invokes the trigger adapter using the existing run_id as an idempotency key,
-        then transitions the run to TRIGGERED in the run registry.
+    def _dispatch_and_mark_triggered(self, run: LogicalRun) -> tuple[LogicalRun, str]:
+        """Dispatch an existing PENDING logical run and mark it TRIGGERED on success."""
+        trigger_result = trigger_pipeline(
+            self._config.pipeline_name,
+            run.run_id,
+            run.trigger_versions,
+        )
+        updated = self._run_registry.update_run_status(
+            run.run_id, RUN_STATUS_TRIGGERED
+        )
+        return (updated or run), trigger_result
+
+    def reconcile_pending_runs(self, raise_on_error: bool = False) -> List[LogicalRun]:
+        """Reconcile existing PENDING runs and missing runs for satisfied persisted state.
+
+        1. Dispatches any existing PENDING runs using their stable run_id and
+           transitions them to TRIGGERED on success.
+        2. Evaluates persisted state against the supported ALL-only condition;
+           if satisfied and no run exists for the derived trigger key, creates
+           the run as PENDING, dispatches it, and transitions it to TRIGGERED.
+
+        Failures are logged via standard logging and recorded in
+        ``startup_recovery_results`` rather than silently suppressed.
         """
         reconciled: List[LogicalRun] = []
+        results: List[StartupRecoveryRecord] = []
+
+        # Step 1 — Reconcile existing PENDING runs first to preserve run IDs.
         for run in self._run_registry.all_runs:
-            if run.status == RUN_STATUS_PENDING:
-                try:
-                    trigger_result = trigger_pipeline(
-                        self._config.pipeline_name,
-                        run.run_id,
-                        run.trigger_versions,
+            if run.status != RUN_STATUS_PENDING:
+                continue
+            trigger_key = self._run_registry.get_trigger_key_for_run(run.run_id) or ""
+            try:
+                final_run, trigger_result = self._dispatch_and_mark_triggered(run)
+                reconciled.append(final_run)
+                results.append(
+                    StartupRecoveryRecord(
+                        status=RECOVERY_STATUS_RECOVERED,
+                        recovery_kind=RECOVERY_KIND_PENDING_RUN,
+                        trigger_key=trigger_key,
+                        run_id=final_run.run_id,
+                        trigger_result=trigger_result,
                     )
-                    updated = self._run_registry.update_run_status(
-                        run.run_id, RUN_STATUS_TRIGGERED
+                )
+                logger.info(
+                    "Startup recovery reconciled pending run_id=%s for pipeline=%s",
+                    final_run.run_id,
+                    self._config.pipeline_name,
+                )
+            except Exception as exc:
+                results.append(
+                    StartupRecoveryRecord(
+                        status=RECOVERY_STATUS_FAILED,
+                        recovery_kind=RECOVERY_KIND_PENDING_RUN,
+                        trigger_key=trigger_key,
+                        run_id=run.run_id,
+                        error=f"{type(exc).__name__}: {exc}",
                     )
-                    if updated:
-                        reconciled.append(updated)
-                except Exception:
-                    if raise_on_error:
-                        raise
+                )
+                logger.error(
+                    "Startup recovery failed for pending run_id=%s pipeline=%s: %s",
+                    run.run_id,
+                    self._config.pipeline_name,
+                    exc,
+                )
+                if raise_on_error:
+                    self._startup_recovery_results = results
+                    raise
+
+        # Step 2 — Detect and recover missing run for satisfied ALL-only persisted state.
+        if self._config.trigger_condition == "ALL":
+            decision = evaluate_condition(self._config, self._states)
+            if decision.is_triggered():
+                trigger_key = build_trigger_key(self._config, self._states)
+                if self._run_registry.find_run(trigger_key) is None:
+                    created_run: Optional[LogicalRun] = None
+                    try:
+                        created_run = self._run_registry.create_run(
+                            trigger_key,
+                            self._config,
+                            self._states,
+                            status=RUN_STATUS_PENDING,
+                        )
+                        if created_run.status != RUN_STATUS_TRIGGERED:
+                            final_run, trigger_result = self._dispatch_and_mark_triggered(
+                                created_run
+                            )
+                            reconciled.append(final_run)
+                            results.append(
+                                StartupRecoveryRecord(
+                                    status=RECOVERY_STATUS_RECOVERED,
+                                    recovery_kind=RECOVERY_KIND_MISSING_RUN,
+                                    trigger_key=trigger_key,
+                                    run_id=final_run.run_id,
+                                    trigger_result=trigger_result,
+                                )
+                            )
+                            logger.info(
+                                "Startup recovery created and triggered missing run_id=%s for pipeline=%s",
+                                final_run.run_id,
+                                self._config.pipeline_name,
+                            )
+                    except Exception as exc:
+                        failed_run_id = (
+                            created_run.run_id if created_run is not None else None
+                        )
+                        results.append(
+                            StartupRecoveryRecord(
+                                status=RECOVERY_STATUS_FAILED,
+                                recovery_kind=RECOVERY_KIND_MISSING_RUN,
+                                trigger_key=trigger_key,
+                                run_id=failed_run_id,
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
+                        )
+                        logger.error(
+                            "Startup recovery failed for missing run (pipeline=%s, run_id=%s): %s",
+                            self._config.pipeline_name,
+                            failed_run_id,
+                            exc,
+                        )
+                        if raise_on_error:
+                            self._startup_recovery_results = results
+                            raise
+
+        self._startup_recovery_results = results
         return reconciled
 
     def process(self, event: DatasetEvent) -> ProcessResult:
@@ -205,34 +383,13 @@ class Orchestrator:
 
         existing = self._states.get(event.dataset_name)
 
-        # Step 2 — sequence-aware staleness check.
-        if event.sequence is not None and existing is not None and existing.accepted_sequence is not None:
-            if event.sequence < existing.accepted_sequence:
-                latency_ms = (time.perf_counter() - t_start) * 1000.0
-                return self._early_exit(OUTCOME_STALE_EVENT, event, latency_ms=latency_ms)
-            if event.sequence == existing.accepted_sequence and event.version != existing.version:
-                latency_ms = (time.perf_counter() - t_start) * 1000.0
-                return self._early_exit(OUTCOME_STALE_EVENT, event, latency_ms=latency_ms)
+        # Steps 2 & 3 — classify event (staleness and duplicate check against accepted state).
+        classification = classify_event_against_state(event, existing)
+        if classification == OUTCOME_STALE_EVENT:
+            latency_ms = (time.perf_counter() - t_start) * 1000.0
+            return self._early_exit(OUTCOME_STALE_EVENT, event, latency_ms=latency_ms)
 
-        # Step 3 — duplicate check against accepted state.
-        is_duplicate = False
-        if (
-            event.event_id
-            and existing is not None
-            and existing.last_event_id is not None
-            and event.event_id == existing.last_event_id
-        ):
-            is_duplicate = True
-        elif (
-            event.sequence is not None
-            and existing is not None
-            and existing.accepted_sequence is not None
-            and event.sequence == existing.accepted_sequence
-            and event.version == existing.version
-        ):
-            is_duplicate = True
-        elif self._is_legacy_duplicate(event, existing):
-            is_duplicate = True
+        is_duplicate = classification == OUTCOME_DUPLICATE_EVENT
 
         if is_duplicate:
             # If the event is a duplicate, state is already persisted.
@@ -287,12 +444,8 @@ class Orchestrator:
             accepted_sequence=event.sequence,
             last_event_id=event.event_id if event.event_id else None,
         )
-        # Atomically save state before updating in-memory state.
-        if isinstance(self._storage, JsonFileStorage):
-            save_state(self._config.pipeline_name, candidate_states, self._state_dir)
-            self._storage._stats["state_writes"] += 1
-        else:
-            self._storage.save_state(self._config.pipeline_name, candidate_states)
+        # Persist through the injected StorageBackend before updating internal state.
+        self._storage.save_state(self._config.pipeline_name, candidate_states)
         self._states[event.dataset_name] = candidate_states[event.dataset_name]
 
         # Step 5 — evaluate condition.

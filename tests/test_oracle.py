@@ -408,6 +408,25 @@ class TestOracleWorkloadEvaluation(unittest.TestCase):
         self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
         self.assertEqual(res.total_runs_expected, 1)
 
+    def test_mixed_sequence_contract_matches_expected_results(self) -> None:
+        from src.baselines.polling_baseline import TimedEvent
+        from src.models.dataset_event import DatasetEvent
+
+        # ds_a starts sequenced (seq=2), then receives unsequenced v99 (must be rejected)
+        # ds_b starts unsequenced (2025-01-15), transitions to seq=1, then receives unsequenced v99 (rejected)
+        workload = [
+            TimedEvent(1.0, DatasetEvent("ds_a", "v2", "2025-01-01T00:00:01+00:00", sequence=2)),
+            TimedEvent(2.0, DatasetEvent("ds_a", "v99", "2025-01-01T00:00:02+00:00", sequence=None)),
+            TimedEvent(3.0, DatasetEvent("ds_b", "2025-01-15", "2025-01-01T00:00:03+00:00", sequence=None)),
+            TimedEvent(4.0, DatasetEvent("ds_b", "v1", "2025-01-01T00:00:04+00:00", sequence=1)),
+            TimedEvent(5.0, DatasetEvent("ds_b", "v99", "2025-01-01T00:00:05+00:00", sequence=None)),
+            TimedEvent(6.0, DatasetEvent("ds_c", "v1", "2025-01-01T00:00:06+00:00", sequence=1)),
+        ]
+        res = oracle_evaluate_workload(self.config, workload)
+        self.assertEqual(res.final_verdict, ORACLE_TRIGGERED)
+        self.assertEqual(res.total_runs_expected, 1)
+        self.assertEqual(res.final_accepted_versions, {"ds_a": "v2", "ds_b": "v1", "ds_c": "v1"})
+
 
 if __name__ == "__main__":
     unittest.main()

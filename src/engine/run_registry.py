@@ -39,6 +39,10 @@ from src.models.dataset_state import DatasetState
 from src.engine.storage import StorageBackend, JsonFileStorage, RunRegistryError
 
 
+class DuplicateRunConflictError(RunRegistryError, ValueError):
+    """Raised when create_run is called for an existing trigger_key with conflicting metadata."""
+
+
 # ---------------------------------------------------------------------------
 # Trigger-key derivation
 # ---------------------------------------------------------------------------
@@ -147,10 +151,17 @@ class RunRegistry:
         states: Dict[str, DatasetState],
         status: str = RUN_STATUS_TRIGGERED,
     ) -> LogicalRun:
-        """Create, persist, and return a new LogicalRun for this trigger key.
+        """Create, persist, and return a LogicalRun for this trigger key.
 
-        Callers MUST check ``find_run`` first.  This method does not enforce
-        uniqueness itself — it trusts the caller to do the idempotency check.
+        Enforces single-process uniqueness per ``trigger_key``:
+        - If a run already exists with identical pipeline_name and
+          trigger_versions, returns the existing run unchanged (preserving its
+          original run_id, status, and snapshot without resetting TRIGGERED
+          to PENDING).
+        - If a run exists with conflicting metadata, raises
+          ``DuplicateRunConflictError``.
+        - Otherwise stages the new run, persists to storage, and commits
+          in-memory state only after persistence succeeds.
 
         Args:
             trigger_key: The deterministic key derived by ``build_trigger_key``.
@@ -160,13 +171,26 @@ class RunRegistry:
                          RUN_STATUS_TRIGGERED). Defaults to RUN_STATUS_TRIGGERED.
 
         Returns:
-            The newly created and persisted ``LogicalRun``.
+            The existing or newly created ``LogicalRun``.
         """
         trigger_versions = {
             name: (states[name].version or "MISSING")
             for name in sorted(config.required_datasets)
             if name in states
         }
+        existing = self.find_run(trigger_key)
+        if existing is not None:
+            if (
+                existing.pipeline_name != config.pipeline_name
+                or existing.trigger_versions != trigger_versions
+            ):
+                raise DuplicateRunConflictError(
+                    f"Conflicting metadata for existing trigger_key '{trigger_key}': "
+                    f"existing=({existing.pipeline_name}, {existing.trigger_versions}), "
+                    f"requested=({config.pipeline_name}, {trigger_versions})."
+                )
+            return existing
+
         run = LogicalRun(
             run_id=uuid.uuid4().hex[:12],   # short, readable, unique
             pipeline_name=config.pipeline_name,
@@ -174,14 +198,17 @@ class RunRegistry:
             trigger_versions=trigger_versions,
             status=status,
         )
-        self._runs.append(run)
-        self._index[trigger_key] = run.run_id
-        self._save()
+        new_runs = [*self._runs, run]
+        new_index = {**self._index, trigger_key: run.run_id}
+        self._storage.save_runs(self._pipeline_name, new_runs, new_index)
+        self._runs = new_runs
+        self._index = new_index
         return run
 
     def update_run_status(self, run_id: str, status: str) -> Optional[LogicalRun]:
-        """Update the status of an existing run and persist changes to disk.
+        """Update the status of an existing run and persist changes safely.
 
+        In-memory state is updated only after storage persistence succeeds.
         Returns the updated LogicalRun, or None if the run_id is not found.
         """
         for i, run in enumerate(self._runs):
@@ -193,8 +220,10 @@ class RunRegistry:
                     trigger_versions=run.trigger_versions,
                     status=status,
                 )
-                self._runs[i] = updated_run
-                self._save()
+                new_runs = list(self._runs)
+                new_runs[i] = updated_run
+                self._storage.save_runs(self._pipeline_name, new_runs, self._index)
+                self._runs = new_runs
                 return updated_run
         return None
 

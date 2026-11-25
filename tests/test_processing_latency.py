@@ -186,14 +186,16 @@ class TestProcessingLatency(unittest.TestCase):
                 with self.assertRaises(RunRegistryError):
                     orch1.process(make_event("dataset_b", "v1", sequence=1))
 
-            # Recreate orchestrator on same directory (recovery startup)
+            # Recreate orchestrator while dispatch fails transiently (creates PENDING run on startup)
             storage2 = JsonFileStorage(state_dir)
-            orch2 = Orchestrator(config, storage=storage2)
+            with patch("src.engine.orchestrator.trigger_pipeline", side_effect=RuntimeError("Transient outage")):
+                orch2 = Orchestrator(config, storage=storage2)
 
-            # State is ready on disk, but run is missing
-            self.assertEqual(len(orch2.run_registry.all_runs), 0)
+            # Startup created the missing run as PENDING when dispatch failed
+            self.assertEqual(len(orch2.run_registry.all_runs), 1)
+            self.assertEqual(orch2.run_registry.all_runs[0].status, RUN_STATUS_PENDING)
 
-            # Redelivery of duplicate event triggers recovery path
+            # Redelivery of duplicate event completes PENDING run via process() recovery path
             dup_ev = make_event("dataset_b", "v1", sequence=1)
             recovery_res = orch2.process(dup_ev)
 

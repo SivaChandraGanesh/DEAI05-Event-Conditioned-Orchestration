@@ -15,17 +15,22 @@ Verifies:
    deterministic latency differences.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from typing import List
 
 from src.baselines.oracle import oracle_evaluate_all
 from src.baselines.polling_baseline import (
     BaselineComparison,
+    EventDrivenBaseline,
     PollingBaseline,
     TimedEvent,
     compare_baselines,
     make_timed_event,
 )
+from src.engine.storage import InMemoryStorage, JsonFileStorage
+from src.models.dataset_event import DatasetEvent
 from src.models.dataset_state import STATUS_MISSING, STATUS_READY
 from src.models.pipeline_config import PipelineConfig
 from src.models.pipeline_decision import VERDICT_BLOCKED, VERDICT_TRIGGERED
@@ -341,6 +346,171 @@ class TestComparativeSimultaneousArrivals(unittest.TestCase):
         # Polling ticks: 0.0, 25.0 -> triggers at 25.0 (latency 15.0)
         self.assertEqual(cmp.polling.detection_time, 25.0)
         self.assertEqual(cmp.polling.detection_latency, 15.0)
+
+
+class TestPollingEventOrderingParity(unittest.TestCase):
+    """Regression tests ensuring PollingBaseline matches Orchestrator event acceptance semantics."""
+
+    def setUp(self) -> None:
+        self.config = _simple_config(("ds_a", "ds_b"))
+
+    def _run_both_modes(self, check_fn) -> None:
+        check_fn("memory", InMemoryStorage())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            check_fn("disk", JsonFileStorage(Path(tmp_dir)))
+
+    def test_lower_sequence_cannot_overwrite_newer_accepted_state(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            workload = [
+                make_timed_event(1.0, "ds_a", "v5", sequence=5),
+                make_timed_event(2.0, "ds_a", "v2", sequence=2),
+            ]
+            pb.poll(10.0, workload)
+            self.assertEqual(pb.states["ds_a"].version, "v5")
+            self.assertEqual(pb.states["ds_a"].accepted_sequence, 5)
+        self._run_both_modes(_check)
+
+    def test_equal_sequence_conflicting_version_is_rejected(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            ev1 = DatasetEvent("ds_a", "v3a", "2025-01-01T00:00:01+00:00", sequence=3)
+            ev2 = DatasetEvent("ds_a", "v3b", "2025-01-01T00:00:02+00:00", sequence=3)
+            workload = [
+                TimedEvent(time=1.0, event=ev1),
+                TimedEvent(time=2.0, event=ev2),
+            ]
+            pb.poll(10.0, workload)
+            self.assertEqual(pb.states["ds_a"].version, "v3a")
+            self.assertEqual(pb.states["ds_a"].accepted_sequence, 3)
+        self._run_both_modes(_check)
+
+    def test_equal_sequence_same_version_treated_as_duplicate(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            workload = [
+                make_timed_event(1.0, "ds_a", "v3", sequence=3),
+                make_timed_event(2.0, "ds_b", "v1", sequence=1),
+                make_timed_event(12.0, "ds_a", "v3", sequence=3),
+            ]
+            res = pb.run_workload(workload)
+            self.assertEqual(res.trigger_count, 1)
+            self.assertEqual(res.final_states["ds_a"].version, "v3")
+        self._run_both_modes(_check)
+
+    def test_repeated_event_id_does_not_change_state_or_last_updated(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            ev1 = DatasetEvent("ds_a", "v1", "2025-01-01T00:00:01+00:00", event_id="fixed_id_1", sequence=1)
+            # Conflicting payload carrying same event_id arrives on a later tick
+            ev2 = DatasetEvent("ds_a", "v1_modified", "2025-01-01T00:00:15+00:00", event_id="fixed_id_1", sequence=2)
+            pb.poll(10.0, [TimedEvent(1.0, ev1)])
+            pb.poll(20.0, [TimedEvent(1.0, ev1), TimedEvent(15.0, ev2)])
+            self.assertEqual(pb.states["ds_a"].version, "v1")
+            self.assertEqual(pb.states["ds_a"].accepted_sequence, 1)
+            self.assertEqual(pb.states["ds_a"].last_event_id, "fixed_id_1")
+        self._run_both_modes(_check)
+
+    def test_replayed_older_event_does_not_regress_accepted_state(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            workload = [
+                make_timed_event(1.0, "ds_a", "v1", sequence=1),
+                make_timed_event(5.0, "ds_a", "v2", sequence=2),
+                make_timed_event(15.0, "ds_a", "v1", sequence=1),
+            ]
+            pb.poll(10.0, workload)
+            pb.poll(20.0, workload)
+            self.assertEqual(pb.states["ds_a"].version, "v2")
+            self.assertEqual(pb.states["ds_a"].accepted_sequence, 2)
+        self._run_both_modes(_check)
+
+    def test_legitimate_newer_events_are_accepted(self) -> None:
+        def _check(mode, storage) -> None:
+            pb = PollingBaseline(self.config, polling_interval=10.0, storage=storage)
+            workload = [
+                make_timed_event(1.0, "ds_a", "v1", sequence=1),
+                make_timed_event(2.0, "ds_b", "v1", sequence=1),
+                make_timed_event(15.0, "ds_a", "v2", sequence=2),
+            ]
+            res = pb.run_workload(workload)
+            self.assertEqual(res.trigger_count, 2)
+            self.assertEqual(res.final_states["ds_a"].version, "v2")
+            self.assertEqual(res.final_states["ds_a"].accepted_sequence, 2)
+        self._run_both_modes(_check)
+
+    def test_polling_and_event_driven_retain_equivalent_final_state(self) -> None:
+        """Both engines converge to identical final DatasetState across complex sequences."""
+        ev_conflict_a = DatasetEvent("ds_a", "v2a", "2025-01-01T00:00:05+00:00", sequence=2)
+        ev_conflict_b = DatasetEvent("ds_a", "v2b", "2025-01-01T00:00:08+00:00", sequence=2)
+        ev_dup_id = DatasetEvent("ds_b", "v1_dup", "2025-01-01T00:00:25+00:00", event_id="b1_id", sequence=2)
+        ev_b1 = DatasetEvent("ds_b", "v1", "2025-01-01T00:00:12+00:00", event_id="b1_id", sequence=1)
+
+        workload = [
+            TimedEvent(5.0, ev_conflict_a),                                  # seq=2 accepted
+            TimedEvent(8.0, ev_conflict_b),                                  # seq=2 conflict -> rejected
+            make_timed_event(11.0, "ds_a", "v1", sequence=1),                # stale lower seq -> rejected
+            TimedEvent(12.0, ev_b1),                                         # seq=1 accepted -> triggers run 1
+            TimedEvent(25.0, ev_dup_id),                                     # same event_id -> duplicate -> ignored
+            make_timed_event(35.0, "ds_a", "v3", sequence=3),                # seq=3 accepted -> triggers run 2
+        ]
+
+        for mode in ("memory", "disk"):
+            with self.subTest(storage_mode=mode):
+                cmp = compare_baselines(self.config, workload, polling_interval=10.0, storage_mode=mode)
+                self.assertTrue(cmp.semantics_equivalent)
+                self.assertEqual(cmp.event_driven.trigger_count, 2)
+                self.assertEqual(cmp.polling.trigger_count, 2)
+                for ds_name in self.config.required_datasets:
+                    ed_st = cmp.event_driven.final_states[ds_name]
+                    pb_st = cmp.polling.final_states[ds_name]
+                    self.assertEqual(pb_st.status, ed_st.status)
+                    self.assertEqual(pb_st.version, ed_st.version)
+                    self.assertEqual(pb_st.accepted_sequence, ed_st.accepted_sequence)
+                    self.assertEqual(pb_st.last_event_id, ed_st.last_event_id)
+
+    def test_legacy_unsequenced_fallback_behavior_preserved(self) -> None:
+        """Date-like versions without sequence numbers preserve legacy fallback parity across engines."""
+        workload = [
+            make_timed_event(5.0, "ds_a", "2025-01-15"),
+            make_timed_event(12.0, "ds_a", "2025-01-15"),  # duplicate legacy version
+            make_timed_event(18.0, "ds_b", "2025-01-15"),
+        ]
+        for mode in ("memory", "disk"):
+            with self.subTest(storage_mode=mode):
+                cmp = compare_baselines(self.config, workload, polling_interval=10.0, storage_mode=mode)
+                self.assertTrue(cmp.semantics_equivalent)
+                self.assertEqual(cmp.event_driven.final_states["ds_a"].accepted_sequence, None)
+                self.assertEqual(cmp.polling.final_states["ds_a"].accepted_sequence, None)
+
+    def test_polling_states_snapshot_cannot_mutate_internal_state(self) -> None:
+        pb = PollingBaseline(self.config, polling_interval=10.0, storage=InMemoryStorage())
+        pb.poll(5.0, [make_timed_event(1.0, "ds_a", "v1", sequence=1)])
+        leaked = pb.states
+        leaked["ds_a"].version = "TAMPERED"
+        leaked["ds_a"].accepted_sequence = None
+        self.assertEqual(pb.states["ds_a"].version, "v1")
+        self.assertEqual(pb.states["ds_a"].accepted_sequence, 1)
+
+    def test_mixed_sequence_parity_between_polling_and_event_driven(self) -> None:
+        """Both approaches reject unsequenced updates once sequenced and handle unsequenced->sequenced transition."""
+        workload = [
+            TimedEvent(1.0, DatasetEvent("ds_a", "2025-01-15", "2025-01-15T00:00:01+00:00", sequence=None)),
+            TimedEvent(5.0, DatasetEvent("ds_a", "v1", "2025-01-15T00:00:05+00:00", sequence=1)),
+            TimedEvent(12.0, DatasetEvent("ds_a", "v99", "2025-01-15T00:00:12+00:00", sequence=None)),  # rejected!
+            TimedEvent(15.0, DatasetEvent("ds_b", "v1", "2025-01-15T00:00:15+00:00", sequence=1)),
+            TimedEvent(25.0, DatasetEvent("ds_a", "v2", "2025-01-15T00:00:25+00:00", sequence=2)),
+        ]
+        for mode in ("memory", "disk"):
+            with self.subTest(storage_mode=mode):
+                cmp = compare_baselines(self.config, workload, polling_interval=10.0, storage_mode=mode)
+                self.assertTrue(cmp.semantics_equivalent)
+                self.assertEqual(cmp.event_driven.triggers[0].trigger_versions["ds_a"], "v1")
+                self.assertEqual(cmp.polling.triggers[0].trigger_versions["ds_a"], "v1")
+                self.assertEqual(cmp.event_driven.final_states["ds_a"].version, "v2")
+                self.assertEqual(cmp.polling.final_states["ds_a"].version, "v2")
+                self.assertEqual(cmp.event_driven.final_states["ds_a"].accepted_sequence, 2)
+                self.assertEqual(cmp.polling.final_states["ds_a"].accepted_sequence, 2)
 
 
 if __name__ == "__main__":

@@ -57,22 +57,27 @@ class TestCrashRecoveryAndIdempotency(unittest.TestCase):
             with self.assertRaises(RunRegistryError):
                 orch1.process(make_event("transactions", "v1"))
 
-        # State is ready on disk, but 0 runs recorded
+        # State is ready on disk, and 0 runs exist prior to restart recovery
+        self.assertEqual(len(RunRegistry(self.config.pipeline_name, self.state_dir).all_runs), 0)
+
+        # Startup recovery on restart creates and triggers the missing run
         orch2 = Orchestrator(self.config, self.state_dir)
         self.assertTrue(orch2.states["customers"].is_ready())
         self.assertTrue(orch2.states["accounts"].is_ready())
         self.assertTrue(orch2.states["transactions"].is_ready())
-        self.assertEqual(len(orch2.run_registry.all_runs), 0)
-
-        # Redelivery recovers and creates the run
-        res = orch2.process(make_event("transactions", "v1"))
-        self.assertEqual(res.outcome, OUTCOME_TRIGGERED)
-        self.assertTrue(res.run_was_new)
         self.assertEqual(len(orch2.run_registry.all_runs), 1)
         self.assertEqual(orch2.run_registry.all_runs[0].status, RUN_STATUS_TRIGGERED)
+        recovered_run_id = orch2.run_registry.all_runs[0].run_id
+
+        # Subsequent redelivery is idempotently ignored as a duplicate
+        res = orch2.process(make_event("transactions", "v1"))
+        self.assertEqual(res.outcome, OUTCOME_DUPLICATE_EVENT)
+        self.assertFalse(res.run_was_new)
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        self.assertEqual(orch2.run_registry.all_runs[0].run_id, recovered_run_id)
 
     def test_2_repeated_recovery_attempts_create_only_one_logical_run(self) -> None:
-        """Scenario 2: Once recovered, further duplicate deliveries must NOT create additional runs."""
+        """Scenario 2: Once recovered on startup, further duplicate deliveries must NOT create additional runs."""
         orch1 = Orchestrator(self.config, self.state_dir)
         orch1.process(make_event("customers", "v1"))
         orch1.process(make_event("accounts", "v1"))
@@ -81,10 +86,8 @@ class TestCrashRecoveryAndIdempotency(unittest.TestCase):
             with self.assertRaises(RunRegistryError):
                 orch1.process(make_event("transactions", "v1"))
 
-        # Recover
+        # Startup recovers the missing run
         orch2 = Orchestrator(self.config, self.state_dir)
-        r_rec = orch2.process(make_event("transactions", "v1"))
-        self.assertEqual(r_rec.outcome, OUTCOME_TRIGGERED)
         self.assertEqual(len(orch2.run_registry.all_runs), 1)
         initial_run_id = orch2.run_registry.all_runs[0].run_id
 
@@ -232,8 +235,8 @@ class TestCrashRecoveryAndIdempotency(unittest.TestCase):
         orch.process(make_event("customers", "v1"))
         orch.process(make_event("accounts", "v1"))
 
-        # Inject failure during save_state for transactions
-        with patch("src.engine.orchestrator.save_state", side_effect=StateStoreError("Disk I/O failure")):
+        # Inject failure during storage.save_state for transactions
+        with patch.object(orch.storage, "save_state", side_effect=StateStoreError("Disk I/O failure")):
             with self.assertRaises(StateStoreError):
                 orch.process(make_event("transactions", "v1"))
 
@@ -247,6 +250,225 @@ class TestCrashRecoveryAndIdempotency(unittest.TestCase):
         orch_reloaded = Orchestrator(self.config, self.state_dir)
         self.assertEqual(orch_reloaded.states["transactions"].status, STATUS_MISSING)
         self.assertEqual(len(orch_reloaded.run_registry.all_runs), 0)
+
+
+class TestStartupRecovery(unittest.TestCase):
+    """Regression tests for startup recovery of missing and pending logical runs."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+        self.config = load_pipeline_config(Path("config/banking_fraud.json"))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _simulate_crash_before_run_creation(self) -> None:
+        """Persist all READY states while failing run creation so disk has state but 0 runs."""
+        orch1 = Orchestrator(self.config, self.state_dir)
+        orch1.process(make_event("customers", "v1", sequence=1))
+        orch1.process(make_event("accounts", "v1", sequence=1))
+
+        with patch.object(
+            orch1.run_registry,
+            "create_run",
+            side_effect=RunRegistryError("Simulated crash before run persistence"),
+        ):
+            with self.assertRaises(RunRegistryError):
+                orch1.process(make_event("transactions", "v1", sequence=1))
+
+        # Confirm persisted state is READY on disk and 0 runs exist in registry
+        from src.engine.state_store import load_state
+        persisted_states = load_state(self.config, self.state_dir)
+        for ds_name in self.config.required_datasets:
+            self.assertEqual(persisted_states[ds_name].status, STATUS_READY)
+        self.assertEqual(len(RunRegistry(self.config.pipeline_name, self.state_dir).all_runs), 0)
+
+    def test_a_startup_recovery_creates_and_triggers_missing_run_without_redelivery(self) -> None:
+        """Test A: Restart with READY state and missing run recovers and triggers without event redelivery."""
+        self._simulate_crash_before_run_creation()
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            return_value="SIMULATED_PIPELINE_TRIGGER",
+        ) as mock_trigger:
+            orch2 = Orchestrator(self.config, self.state_dir)
+
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        recovered_run = orch2.run_registry.all_runs[0]
+        self.assertEqual(recovered_run.status, RUN_STATUS_TRIGGERED)
+        self.assertEqual(
+            recovered_run.trigger_versions,
+            {"accounts": "v1", "customers": "v1", "transactions": "v1"},
+        )
+        mock_trigger.assert_called_once_with(
+            self.config.pipeline_name,
+            recovered_run.run_id,
+            recovered_run.trigger_versions,
+        )
+
+    def test_b_repeated_restarts_after_recovery_do_not_duplicate_or_retrigger(self) -> None:
+        """Test B: Repeated restarts after startup recovery create no duplicates and do not re-dispatch."""
+        self._simulate_crash_before_run_creation()
+
+        orch2 = Orchestrator(self.config, self.state_dir)
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        recovered_run_id = orch2.run_registry.all_runs[0].run_id
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            return_value="SIMULATED_PIPELINE_TRIGGER",
+        ) as mock_trigger:
+            orch3 = Orchestrator(self.config, self.state_dir)
+            orch4 = Orchestrator(self.config, self.state_dir)
+
+        mock_trigger.assert_not_called()
+        self.assertEqual(len(orch4.run_registry.all_runs), 1)
+        self.assertEqual(orch4.run_registry.all_runs[0].run_id, recovered_run_id)
+        self.assertEqual(orch4.run_registry.all_runs[0].status, RUN_STATUS_TRIGGERED)
+
+    def test_c_startup_with_incomplete_dependencies_creates_no_run(self) -> None:
+        """Test C: Startup on empty or partial state never creates an unintended logical run."""
+        # Empty directory
+        with patch("src.engine.orchestrator.trigger_pipeline") as mock_trigger:
+            orch_empty = Orchestrator(self.config, self.state_dir)
+        mock_trigger.assert_not_called()
+        self.assertEqual(len(orch_empty.run_registry.all_runs), 0)
+
+        # Partial dependencies ready (2 of 3)
+        orch_empty.process(make_event("customers", "v1", sequence=1))
+        orch_empty.process(make_event("accounts", "v1", sequence=1))
+
+        with patch("src.engine.orchestrator.trigger_pipeline") as mock_trigger_partial:
+            orch_partial = Orchestrator(self.config, self.state_dir)
+        mock_trigger_partial.assert_not_called()
+        self.assertEqual(len(orch_partial.run_registry.all_runs), 0)
+
+    def test_d_startup_recovery_retains_pending_run_id_without_duplicate(self) -> None:
+        """Test D: Restart with an existing PENDING run retains its run_id and creates no duplicate."""
+        orch1 = Orchestrator(self.config, self.state_dir)
+        orch1.process(make_event("customers", "v1", sequence=1))
+        orch1.process(make_event("accounts", "v1", sequence=1))
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            side_effect=RuntimeError("Downstream outage"),
+        ):
+            with self.assertRaises(RuntimeError):
+                orch1.process(make_event("transactions", "v1", sequence=1))
+
+        self.assertEqual(len(orch1.run_registry.all_runs), 1)
+        pending_run_id = orch1.run_registry.all_runs[0].run_id
+        self.assertEqual(orch1.run_registry.all_runs[0].status, RUN_STATUS_PENDING)
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            return_value="SIMULATED_PIPELINE_TRIGGER",
+        ) as mock_trigger:
+            orch2 = Orchestrator(self.config, self.state_dir)
+
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        reconciled = orch2.run_registry.all_runs[0]
+        self.assertEqual(reconciled.run_id, pending_run_id)
+        self.assertEqual(reconciled.status, RUN_STATUS_TRIGGERED)
+        mock_trigger.assert_called_once_with(
+            self.config.pipeline_name,
+            pending_run_id,
+            reconciled.trigger_versions,
+        )
+
+    def test_e_startup_recovery_failure_is_observable_and_remains_recoverable(self) -> None:
+        """Test E: Startup dispatch failure is logged, exposed structurally, leaves run PENDING, and recovers later."""
+        self._simulate_crash_before_run_creation()
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            side_effect=RuntimeError("Simulated startup dispatch outage"),
+        ):
+            with self.assertLogs("src.engine.orchestrator", level="ERROR") as log_ctx:
+                orch2 = Orchestrator(self.config, self.state_dir)
+
+        # Failure is observable in standard logging without silently swallowing
+        self.assertTrue(
+            any("Simulated startup dispatch outage" in msg for msg in log_ctx.output),
+            f"Expected failure log, got: {log_ctx.output}",
+        )
+
+        # Failure is observable via structured startup recovery results
+        self.assertTrue(hasattr(orch2, "startup_recovery_results"))
+        self.assertEqual(len(orch2.startup_recovery_results), 1)
+        failure_rec = orch2.startup_recovery_results[0]
+        self.assertEqual(failure_rec.status, "FAILED")
+        self.assertIn("Simulated startup dispatch outage", failure_rec.error or "")
+
+        # Run was created as PENDING and NOT wrongly marked TRIGGERED
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        pending_run = orch2.run_registry.all_runs[0]
+        self.assertEqual(pending_run.status, RUN_STATUS_PENDING)
+
+        # Subsequent restart succeeds and preserves the same run_id
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            return_value="SIMULATED_PIPELINE_TRIGGER",
+        ) as mock_trigger:
+            orch3 = Orchestrator(self.config, self.state_dir)
+
+        self.assertEqual(len(orch3.run_registry.all_runs), 1)
+        final_run = orch3.run_registry.all_runs[0]
+        self.assertEqual(final_run.run_id, pending_run.run_id)
+        self.assertEqual(final_run.status, RUN_STATUS_TRIGGERED)
+        mock_trigger.assert_called_once_with(
+            self.config.pipeline_name,
+            pending_run.run_id,
+            final_run.trigger_versions,
+        )
+
+    def test_f_startup_pending_run_dispatch_failure_is_observable(self) -> None:
+        """Test F: Existing PENDING run whose startup dispatch fails is logged, observable, and remains PENDING."""
+        orch1 = Orchestrator(self.config, self.state_dir)
+        orch1.process(make_event("customers", "v1", sequence=1))
+        orch1.process(make_event("accounts", "v1", sequence=1))
+
+        with patch("src.engine.orchestrator.trigger_pipeline", side_effect=RuntimeError("Initial outage")):
+            with self.assertRaises(RuntimeError):
+                orch1.process(make_event("transactions", "v1", sequence=1))
+
+        pending_run_id = orch1.run_registry.all_runs[0].run_id
+
+        with patch(
+            "src.engine.orchestrator.trigger_pipeline",
+            side_effect=RuntimeError("Ongoing outage on restart"),
+        ):
+            with self.assertLogs("src.engine.orchestrator", level="ERROR") as log_ctx:
+                orch2 = Orchestrator(self.config, self.state_dir)
+
+        self.assertTrue(any("Ongoing outage on restart" in msg for msg in log_ctx.output))
+        self.assertTrue(hasattr(orch2, "startup_recovery_results"))
+        self.assertEqual(len(orch2.startup_recovery_results), 1)
+        self.assertEqual(orch2.startup_recovery_results[0].status, "FAILED")
+        self.assertEqual(orch2.startup_recovery_results[0].run_id, pending_run_id)
+        self.assertEqual(orch2.run_registry.all_runs[0].status, RUN_STATUS_PENDING)
+
+    def test_g_startup_recovery_works_with_in_memory_storage(self) -> None:
+        """Test G: Startup recovery also works cleanly when using InMemoryStorage."""
+        from src.engine.storage import InMemoryStorage
+
+        mem = InMemoryStorage()
+        orch1 = Orchestrator(self.config, storage=mem)
+        orch1.process(make_event("customers", "v1", sequence=1))
+        orch1.process(make_event("accounts", "v1", sequence=1))
+
+        with patch.object(
+            orch1.run_registry,
+            "create_run",
+            side_effect=RunRegistryError("Simulated memory crash"),
+        ):
+            with self.assertRaises(RunRegistryError):
+                orch1.process(make_event("transactions", "v1", sequence=1))
+
+        orch2 = Orchestrator(self.config, storage=mem)
+        self.assertEqual(len(orch2.run_registry.all_runs), 1)
+        self.assertEqual(orch2.run_registry.all_runs[0].status, RUN_STATUS_TRIGGERED)
 
 
 if __name__ == "__main__":

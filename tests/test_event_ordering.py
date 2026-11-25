@@ -411,5 +411,68 @@ class TestRestartPersistence(unittest.TestCase):
         self.assertEqual(ev1.sequence, ev2.sequence)
 
 
+class TestMixedSequencePolicy(unittest.TestCase):
+    """Explicit safety contract for mixed sequenced and unsequenced events."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unsequenced_event_cannot_overwrite_sequenced_state(self):
+        """Rule A: Once sequence-ordered, unsequenced update is rejected without regression."""
+        orch = _orch(self.state_dir)
+        r1 = orch.process(_make("customers", "v5", sequence=5))
+        self.assertEqual(r1.outcome, OUTCOME_BLOCKED)
+
+        r_unseq = orch.process(DatasetEvent("customers", "v99", "2025-01-02T00:00:00+00:00", sequence=None))
+        self.assertEqual(r_unseq.outcome, OUTCOME_STALE_EVENT)
+        self.assertEqual(orch.states["customers"].version, "v5")
+        self.assertEqual(orch.states["customers"].accepted_sequence, 5)
+
+        # Persists across restart
+        orch2 = _orch(self.state_dir)
+        r_unseq2 = orch2.process(DatasetEvent("customers", "2025-01-03", "2025-01-03T00:00:00+00:00", sequence=None))
+        self.assertEqual(r_unseq2.outcome, OUTCOME_STALE_EVENT)
+        self.assertEqual(orch2.states["customers"].version, "v5")
+        self.assertEqual(orch2.states["customers"].accepted_sequence, 5)
+
+    def test_transition_from_unsequenced_to_sequenced_establishes_boundary(self):
+        """Rule G + A + E: Legacy unsequenced state transitions cleanly to sequenced tracking."""
+        orch = _orch(self.state_dir)
+        r_leg = orch.process(DatasetEvent("customers", "2025-01-15", FIXED_TS, sequence=None))
+        self.assertEqual(r_leg.outcome, OUTCOME_BLOCKED)
+        self.assertIsNone(orch.states["customers"].accepted_sequence)
+
+        # Even if version string matches, sequenced arrival establishes explicit sequence boundary
+        r_seq = orch.process(DatasetEvent("customers", "2025-01-15", "2025-01-15T01:00:00+00:00", sequence=1))
+        self.assertEqual(r_seq.outcome, OUTCOME_BLOCKED)
+        self.assertEqual(orch.states["customers"].accepted_sequence, 1)
+
+        # Subsequent unsequenced event is now rejected (cannot erase boundary)
+        r_unseq_after = orch.process(DatasetEvent("customers", "2025-01-16", "2025-01-16T00:00:00+00:00", sequence=None))
+        self.assertEqual(r_unseq_after.outcome, OUTCOME_STALE_EVENT)
+        self.assertEqual(orch.states["customers"].accepted_sequence, 1)
+        self.assertEqual(orch.states["customers"].version, "2025-01-15")
+
+        # Higher sequence is accepted
+        r_higher = orch.process(DatasetEvent("customers", "2025-01-17", "2025-01-17T00:00:00+00:00", sequence=2))
+        self.assertEqual(r_higher.outcome, OUTCOME_BLOCKED)
+        self.assertEqual(orch.states["customers"].accepted_sequence, 2)
+        self.assertEqual(orch.states["customers"].version, "2025-01-17")
+
+    def test_repeated_event_id_remains_idempotent_in_mixed_stream(self):
+        """Rule D: Repeated event_id on ordered state returns DUPLICATE_EVENT."""
+        orch = _orch(self.state_dir)
+        ev = DatasetEvent("customers", "v5", FIXED_TS, sequence=5)
+        orch.process(ev)
+        dup = DatasetEvent("customers", "v5", FIXED_TS, event_id=ev.event_id, sequence=None)
+        r = orch.process(dup)
+        self.assertEqual(r.outcome, OUTCOME_DUPLICATE_EVENT)
+        self.assertEqual(orch.states["customers"].accepted_sequence, 5)
+
+
 if __name__ == "__main__":
     unittest.main()

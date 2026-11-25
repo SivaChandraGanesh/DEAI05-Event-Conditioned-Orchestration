@@ -384,6 +384,40 @@ class TestStorageAbstraction(unittest.TestCase):
             self.assertEqual(p_data["status"], "NOT_MEASURED")
             self.assertIn("InMemoryStorage is ephemeral", p_data["reason"])
 
+    def test_orchestrator_routes_saves_through_injected_storage_interface(self) -> None:
+        """Orchestrator must call storage.save_state() directly instead of bypassing JsonFileStorage."""
+        class SpyJsonStorage(JsonFileStorage):
+            def __init__(self, state_dir) -> None:
+                super().__init__(state_dir)
+                self.save_state_calls = 0
+
+            def save_state(self, pipeline_name, states) -> None:
+                self.save_state_calls += 1
+                super().save_state(pipeline_name, states)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            spy = SpyJsonStorage(tmp_dir)
+            orch = Orchestrator(self.config, storage=spy)
+            init_calls = spy.save_state_calls
+            orch.process(make_event("dataset_a", "v1", sequence=1))
+            self.assertEqual(spy.save_state_calls, init_calls + 1)
+            self.assertEqual(spy.stats["state_writes"], init_calls + 1)
+
+    def test_failed_save_does_not_increment_successful_write_stats_or_mutate_state(self) -> None:
+        """Failed JsonFileStorage.save_state must not increment state_writes or corrupt orchestrator state."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            storage = JsonFileStorage(tmp_dir)
+            orch = Orchestrator(self.config, storage=storage)
+            orch.process(make_event("dataset_a", "v1", sequence=1))
+            writes_before = storage.stats["state_writes"]
+
+            with patch("os.replace", side_effect=OSError("Simulated disk failure")):
+                with self.assertRaises(StateStoreError):
+                    orch.process(make_event("dataset_b", "v1", sequence=1))
+
+            self.assertEqual(storage.stats["state_writes"], writes_before)
+            self.assertEqual(orch.states["dataset_b"].status, STATUS_MISSING)
+
 
 if __name__ == "__main__":
     unittest.main()

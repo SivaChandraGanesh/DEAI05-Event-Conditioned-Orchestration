@@ -105,9 +105,9 @@ def _eval_all(
         if ds is None or not ds.is_ready():
             missing.append(name)
 
-    # Build a snapshot of the required datasets only (extras excluded).
+    # Build a defensive snapshot of the required datasets only (extras excluded).
     snapshot: Dict[str, DatasetState] = {
-        name: states[name]
+        name: DatasetState.from_dict(states[name].to_dict())
         for name in config.required_datasets
         if name in states
     }
