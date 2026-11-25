@@ -256,6 +256,17 @@ class TestUnsupportedCondition(unittest.TestCase):
             evaluate_condition(config, states)
         self.assertIn("ALL", str(ctx.exception))
 
+    def test_condition_rule_config_rejected_cleanly_by_legacy_engine(self) -> None:
+        config = PipelineConfig(
+            pipeline_name="rule_pipeline",
+            required_datasets=frozenset(["ratings", "users"]),
+            condition_rule="ratings OR users",
+        )
+        states = {"ratings": _ready("ratings")}
+        with self.assertRaises(UnsupportedConditionError) as ctx:
+            evaluate_condition(config, states)
+        self.assertIn("evaluate_config_rule", str(ctx.exception))
+
 
 # ---------------------------------------------------------------------------
 # Movie Analytics full four-step scenario (README demonstration)

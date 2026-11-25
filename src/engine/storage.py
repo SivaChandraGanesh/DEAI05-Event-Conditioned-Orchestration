@@ -23,10 +23,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from src.models.dataset_state import DatasetState, STATUS_MISSING
 from src.models.logical_run import LogicalRun
+
+PartitionStateKey = Tuple[str, Optional[str]]
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +94,28 @@ class StorageBackend(ABC):
     ) -> None:
         """Persist current dataset states for a pipeline."""
         ...
+
+    def load_partitioned_state(
+        self,
+        pipeline_name: str,
+    ) -> Dict[PartitionStateKey, DatasetState]:
+        """Load dataset states keyed unambiguously by ``(dataset_name, partition_key)``."""
+        legacy = self.load_state(pipeline_name)
+        return {(name, ds.partition_key): ds for name, ds in legacy.items()}
+
+    def save_partitioned_state(
+        self,
+        pipeline_name: str,
+        states: Mapping[PartitionStateKey, DatasetState],
+    ) -> None:
+        """Persist dataset states keyed by ``(dataset_name, partition_key)``."""
+        if any(pk is not None for (_, pk) in states.keys()):
+            raise StateStoreError(
+                f"{type(self).__name__} does not support partitioned states."
+            )
+        self.save_state(
+            pipeline_name, {ds_name: st for (ds_name, _), st in states.items()}
+        )
 
     # --- Logical Run Operations ---
 
@@ -239,6 +263,11 @@ class JsonFileStorage(StorageBackend):
         states: Dict[str, DatasetState] = {}
         for entry in data.get("datasets", []):
             ds = DatasetState.from_dict(entry)
+            if ds.partition_key is not None:
+                raise StateStoreError(
+                    f"State file '{state_file}' contains partitioned records; "
+                    f"use load_partitioned_state() instead of unpartitioned load_state()."
+                )
             states[ds.dataset_name] = ds
 
         for name in req:
@@ -248,10 +277,54 @@ class JsonFileStorage(StorageBackend):
         self._stats["state_reads"] += 1
         return states
 
-    def save_state(
+    def load_partitioned_state(
         self,
         pipeline_name: str,
-        states: Dict[str, DatasetState],
+    ) -> Dict[PartitionStateKey, DatasetState]:
+        state_file = self._state_file_path(pipeline_name)
+        if not state_file.exists():
+            self._stats["state_reads"] += 1
+            return {}
+
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise StateStoreError(
+                f"Cannot read state file '{state_file}': {exc}"
+            ) from exc
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise StateStoreError(
+                f"State file '{state_file}' is not valid JSON: {exc}"
+            ) from exc
+
+        states: Dict[PartitionStateKey, DatasetState] = {}
+        for entry in data.get("datasets", []):
+            ds = DatasetState.from_dict(entry)
+            states[(ds.dataset_name, ds.partition_key)] = ds
+
+        self._stats["state_reads"] += 1
+        return states
+
+    def save_partitioned_state(
+        self,
+        pipeline_name: str,
+        states: Mapping[PartitionStateKey, DatasetState],
+    ) -> None:
+        for (ds_name, pk), ds in states.items():
+            if ds.dataset_name != ds_name or ds.partition_key != pk:
+                raise StateStoreError(
+                    f"Partition state key {(ds_name, pk)!r} does not match "
+                    f"DatasetState ({ds.dataset_name!r}, {ds.partition_key!r})."
+                )
+        self._write_state_records(pipeline_name, list(states.values()))
+
+    def _write_state_records(
+        self,
+        pipeline_name: str,
+        records: List[DatasetState],
     ) -> None:
         self._state_dir.mkdir(parents=True, exist_ok=True)
         state_file = self._state_file_path(pipeline_name)
@@ -259,7 +332,7 @@ class JsonFileStorage(StorageBackend):
         payload = {
             "pipeline_name": pipeline_name,
             "saved_at": _utc_now(),
-            "datasets": [ds.to_dict() for ds in states.values()],
+            "datasets": [ds.to_dict() for ds in records],
         }
 
         serialized = json.dumps(payload, indent=2, ensure_ascii=False)
@@ -291,6 +364,13 @@ class JsonFileStorage(StorageBackend):
             ) from exc
 
         self._stats["state_writes"] += 1
+
+    def save_state(
+        self,
+        pipeline_name: str,
+        states: Dict[str, DatasetState],
+    ) -> None:
+        self._write_state_records(pipeline_name, list(states.values()))
 
     def load_runs(
         self,
@@ -394,7 +474,7 @@ class InMemoryStorage(StorageBackend):
     """
 
     def __init__(self) -> None:
-        self._states: Dict[str, Dict[str, DatasetState]] = {}
+        self._states: Dict[str, Dict[PartitionStateKey, DatasetState]] = {}
         self._runs: Dict[str, List[LogicalRun]] = {}
         self._indices: Dict[str, Dict[str, str]] = {}
         self._stats = {
@@ -454,9 +534,15 @@ class InMemoryStorage(StorageBackend):
         req = set(required_datasets) if required_datasets is not None else set()
 
         raw_states = self._states.get(pipeline_name, {})
+        if any(pk is not None for (_, pk) in raw_states.keys()):
+            raise StateStoreError(
+                f"InMemoryStorage contains partitioned records for '{pipeline_name}'; "
+                f"use load_partitioned_state() instead of unpartitioned load_state()."
+            )
         # Return deep-copied state objects
         result: Dict[str, DatasetState] = {
-            k: DatasetState.from_dict(v.to_dict()) for k, v in raw_states.items()
+            ds_name: DatasetState.from_dict(v.to_dict())
+            for (ds_name, _), v in raw_states.items()
         }
 
         for name in req:
@@ -473,8 +559,36 @@ class InMemoryStorage(StorageBackend):
         self._stats["state_writes"] += 1
         # Store deep-copied state objects to prevent external mutation
         self._states[pipeline_name] = {
-            k: DatasetState.from_dict(v.to_dict()) for k, v in states.items()
+            (k, v.partition_key): DatasetState.from_dict(v.to_dict())
+            for k, v in states.items()
         }
+
+    def load_partitioned_state(
+        self,
+        pipeline_name: str,
+    ) -> Dict[PartitionStateKey, DatasetState]:
+        self._stats["state_reads"] += 1
+        raw_states = self._states.get(pipeline_name, {})
+        return {
+            (ds_name, pk): DatasetState.from_dict(v.to_dict())
+            for (ds_name, pk), v in raw_states.items()
+        }
+
+    def save_partitioned_state(
+        self,
+        pipeline_name: str,
+        states: Mapping[PartitionStateKey, DatasetState],
+    ) -> None:
+        copied: Dict[PartitionStateKey, DatasetState] = {}
+        for (ds_name, pk), ds in states.items():
+            if ds.dataset_name != ds_name or ds.partition_key != pk:
+                raise StateStoreError(
+                    f"Partition state key {(ds_name, pk)!r} does not match "
+                    f"DatasetState ({ds.dataset_name!r}, {ds.partition_key!r})."
+                )
+            copied[(ds_name, pk)] = DatasetState.from_dict(ds.to_dict())
+        self._stats["state_writes"] += 1
+        self._states[pipeline_name] = copied
 
     def load_runs(
         self,

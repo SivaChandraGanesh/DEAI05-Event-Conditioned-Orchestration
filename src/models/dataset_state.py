@@ -32,6 +32,30 @@ STATUS_MISSING: str = "MISSING"
 STATUS_READY: str = "READY"
 
 
+def validate_partition_key(partition_key: Optional[str]) -> Optional[str]:
+    """Validate an opaque partition identifier.
+
+    ``None`` represents an unpartitioned scope. Non-None values must be non-empty
+    strings without leading/trailing whitespace, internal whitespace, or control chars.
+    """
+    if partition_key is None:
+        return None
+    if not isinstance(partition_key, str):
+        raise ValueError(
+            f"partition_key must be a string or None, got {type(partition_key).__name__}."
+        )
+    if (
+        partition_key == ""
+        or partition_key != partition_key.strip()
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in partition_key)
+    ):
+        raise ValueError(
+            f"Invalid partition_key {partition_key!r}: must be non-empty with no "
+            f"whitespace or control characters."
+        )
+    return partition_key
+
+
 @dataclass
 class DatasetState:
     """Mutable record of a dataset's current readiness within a pipeline.
@@ -55,6 +79,10 @@ class DatasetState:
     last_updated: Optional[str] = None
     accepted_sequence: Optional[int] = None
     last_event_id: Optional[str] = None
+    partition_key: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        validate_partition_key(self.partition_key)
 
     def is_ready(self) -> bool:
         """Return True iff this dataset has status READY."""
@@ -62,7 +90,7 @@ class DatasetState:
 
     def to_dict(self) -> dict:
         """Serialize to a plain dict suitable for JSON encoding."""
-        return {
+        payload = {
             "dataset_name": self.dataset_name,
             "status": self.status,
             "version": self.version,
@@ -70,13 +98,16 @@ class DatasetState:
             "accepted_sequence": self.accepted_sequence,
             "last_event_id": self.last_event_id,
         }
+        if self.partition_key is not None:
+            payload["partition_key"] = self.partition_key
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict) -> "DatasetState":
         """Deserialize from a plain dict produced by to_dict().
 
-        Backward-compatible: JSON files that pre-date ``accepted_sequence``
-        and ``last_event_id`` load correctly because both default to None.
+        Backward-compatible: JSON files that pre-date ``accepted_sequence``,
+        ``last_event_id``, and ``partition_key`` load correctly with None defaults.
         """
         return cls(
             dataset_name=data["dataset_name"],
@@ -85,4 +116,5 @@ class DatasetState:
             last_updated=data.get("last_updated"),
             accepted_sequence=data.get("accepted_sequence"),
             last_event_id=data.get("last_event_id"),
+            partition_key=data.get("partition_key"),
         )

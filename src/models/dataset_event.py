@@ -31,8 +31,11 @@ works identically to before — ``event_id`` defaults to ``""`` and
 """
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Optional
+
+from src.models.dataset_state import validate_partition_key
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,7 @@ class DatasetEvent:
     timestamp: str
     event_id: str = ""
     sequence: Optional[int] = None
+    partition_key: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.dataset_name or not self.dataset_name.strip():
@@ -68,10 +72,18 @@ class DatasetEvent:
             raise ValueError("version must be a non-empty string.")
         if not self.timestamp or not self.timestamp.strip():
             raise ValueError("timestamp must be a non-empty string.")
+        validate_partition_key(self.partition_key)
         # Auto-generate a deterministic event_id when the caller passes "".
-        # We use object.__setattr__ because the dataclass is frozen.
+        # Unpartitioned events preserve the exact legacy digest formula; partitioned
+        # events encode partition_key unambiguously to prevent collisions.
         if not self.event_id:
-            digest = hashlib.sha256(
-                f"{self.dataset_name}:{self.version}:{self.timestamp}".encode()
-            ).hexdigest()[:16]
+            if self.partition_key is None:
+                raw_identity = f"{self.dataset_name}:{self.version}:{self.timestamp}"
+            else:
+                raw_identity = json.dumps(
+                    [self.dataset_name, self.partition_key, self.version, self.timestamp],
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                )
+            digest = hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:16]
             object.__setattr__(self, "event_id", digest)
