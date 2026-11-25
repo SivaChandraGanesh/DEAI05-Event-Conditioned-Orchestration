@@ -15,7 +15,7 @@
 | **Logical Processors** | `16` cores | `os.cpu_count()` |
 | **Architecture** | `AMD64` | `platform.machine()` |
 | **Total Physical RAM** | `15.65 GB` (16803053568 bytes) | `kernel32.GlobalMemoryStatusEx` (`ullTotalPhys`) |
-| **Available RAM** | `0.97 GB` | `kernel32.GlobalMemoryStatusEx` (`ullAvailPhys`) |
+| **Available RAM** | `3.33 GB` | `kernel32.GlobalMemoryStatusEx` (`ullAvailPhys`) |
 
 ---
 
@@ -23,7 +23,7 @@
 
 | Software Attribute | Inspected Specification | Source / Verification Method |
 |---|---|---|
-| **Operating System** | `Windows 10 (Build 10.0.26200)` | `platform.system()`, `platform.release()`, `platform.version()` |
+| **Operating System** | `Windows 10 (Build 10.0.26300)` | `platform.system()`, `platform.release()`, `platform.version()` |
 | **Python Version** | `3.11.9` | `platform.python_version()` |
 | **Python Implementation** | `CPython` (64-bit) | `platform.python_implementation()` |
 | **Python Build Info** | `3.11.9 (tags/v3.11.9:de54cf5, Apr  2 2024, 10:12:12) [MSC v.1938 64 bit (AMD64)]` | `sys.version` |

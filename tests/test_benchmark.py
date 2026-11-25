@@ -17,6 +17,7 @@ import unittest
 from src.baselines.benchmark_runner import (
     BenchmarkRunner,
     BenchmarkSuiteResult,
+    SCENARIOS_ALL,
     calculate_percentile,
     compute_distribution_stats,
     generate_markdown_report,
@@ -310,6 +311,118 @@ class TestResourceEnvelopeArtifacts(unittest.TestCase):
                 loaded_env = json.load(f)
             self.assertEqual(loaded_env["os"], env["os"])
             self.assertEqual(loaded_env["cpu_model"], env["cpu_model"])
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Scenarios & Oracle Verification Tests
+# ---------------------------------------------------------------------------
+
+class TestDeterministicScenarios(unittest.TestCase):
+    """Test deterministic workload generation for all 6 benchmark scenarios."""
+
+    def setUp(self) -> None:
+        self.config = _test_config()
+
+    def test_all_scenarios_generate_valid_workload(self) -> None:
+        for sc in SCENARIOS_ALL:
+            with self.subTest(scenario=sc):
+                events, final_t, probe = generate_trial_workload(
+                    self.config, trial_idx=0, base_seed=42, scenario=sc
+                )
+                self.assertGreater(len(events), 0)
+                self.assertGreater(final_t, 0.0)
+                self.assertIsNotNone(probe)
+                for e in events:
+                    self.assertIsNotNone(e.event.event_id)
+                    self.assertIsNotNone(e.event.sequence)
+
+    def test_scenario_seed_reproducibility(self) -> None:
+        for sc in SCENARIOS_ALL:
+            with self.subTest(scenario=sc):
+                w1, t1, _ = generate_trial_workload(self.config, trial_idx=1, base_seed=123, scenario=sc)
+                w2, t2, _ = generate_trial_workload(self.config, trial_idx=1, base_seed=123, scenario=sc)
+                self.assertEqual(t1, t2)
+                self.assertEqual(len(w1), len(w2))
+                for e1, e2 in zip(w1, w2):
+                    self.assertEqual(e1.time, e2.time)
+                    self.assertEqual(e1.dataset_name, e2.dataset_name)
+                    self.assertEqual(e1.version, e2.version)
+                    self.assertEqual(e1.event.sequence, e2.event.sequence)
+
+    def test_late_older_version_pattern(self) -> None:
+        w, _, _ = generate_trial_workload(self.config, trial_idx=0, base_seed=42, scenario="late_older_version")
+        first_ds = sorted(self.config.required_datasets)[0]
+        ds_events = [e for e in w if e.dataset_name == first_ds]
+        self.assertGreaterEqual(len(ds_events), 2)
+        # First event is v2 with seq 2, second is v1 with seq 1
+        self.assertEqual(ds_events[0].version, "v2")
+        self.assertEqual(ds_events[0].event.sequence, 2)
+        self.assertEqual(ds_events[1].version, "v1")
+        self.assertEqual(ds_events[1].event.sequence, 1)
+
+    def test_replay_after_trigger_pattern(self) -> None:
+        w, _, _ = generate_trial_workload(self.config, trial_idx=0, base_seed=42, scenario="replay_after_trigger")
+        req_count = len(self.config.required_datasets)
+        # Should contain at least 2 full rounds of events
+        self.assertEqual(len(w), req_count * 2)
+
+    def test_crash_restart_pattern(self) -> None:
+        w, _, _ = generate_trial_workload(self.config, trial_idx=0, base_seed=42, scenario="crash_restart")
+        req_count = len(self.config.required_datasets)
+        # Should contain req_count + 1 redelivery
+        self.assertEqual(len(w), req_count + 1)
+
+
+class TestBenchmarkRunnerScenarios(unittest.TestCase):
+    """Test BenchmarkRunner scenario execution and reporting."""
+
+    def setUp(self) -> None:
+        self.config = _test_config()
+
+    def test_benchmark_scenario_in_order(self) -> None:
+        runner = BenchmarkRunner(
+            config=self.config,
+            polling_intervals=[5.0],
+            trials_per_condition=2,
+            base_seed=42,
+            warmup_trials=0,
+        )
+        res = runner.benchmark_scenario("in_order")
+        self.assertEqual(res["scenario_name"], "in_order")
+        self.assertEqual(res["event_driven"]["kpi1_correctness_percentage"], 100.0)
+        self.assertEqual(res["event_driven"]["kpi2_duplicate_rate_percentage"], 0.0)
+        self.assertEqual(res["polling"]["polling_5s"]["status"], "MEASURED")
+        self.assertEqual(res["polling"]["polling_5s"]["kpi1_correctness_percentage"], 100.0)
+
+    def test_benchmark_scenario_crash_restart_polling_not_measured(self) -> None:
+        runner = BenchmarkRunner(
+            config=self.config,
+            polling_intervals=[5.0],
+            trials_per_condition=2,
+            base_seed=42,
+            warmup_trials=0,
+        )
+        res = runner.benchmark_scenario("crash_restart")
+        self.assertEqual(res["scenario_name"], "crash_restart")
+        self.assertEqual(res["event_driven"]["kpi1_correctness_percentage"], 100.0)
+        self.assertEqual(res["event_driven"]["kpi2_duplicate_rate_percentage"], 0.0)
+        self.assertEqual(res["polling"]["polling_5s"]["status"], "NOT_MEASURED")
+        self.assertIn("no persistent state", res["polling"]["polling_5s"]["reason"])
+
+    def test_markdown_report_includes_section_8(self) -> None:
+        runner = BenchmarkRunner(
+            config=self.config,
+            polling_intervals=[5.0],
+            trials_per_condition=1,
+            base_seed=42,
+            warmup_trials=0,
+            scenario="in_order",
+        )
+        suite = runner.run_suite()
+        report = generate_markdown_report(suite)
+        self.assertIn("## 8. Hard-Case Benchmark Scenarios & Independent Oracle Verification", report)
+        self.assertIn("in_order", report)
+        self.assertIn("Polling Baseline Crash-Restart Limitation", report)
 
 
 if __name__ == "__main__":

@@ -33,13 +33,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from src.models.logical_run import LogicalRun
+from src.models.logical_run import LogicalRun, RUN_STATUS_PENDING, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PipelineConfig
 from src.models.dataset_state import DatasetState
-
-
-class RunRegistryError(IOError):
-    """Raised when the run registry file cannot be read or written."""
+from src.engine.storage import StorageBackend, JsonFileStorage, RunRegistryError
 
 
 # ---------------------------------------------------------------------------
@@ -85,23 +82,48 @@ def build_trigger_key(
 class RunRegistry:
     """Persistent store of logical pipeline runs for one pipeline.
 
-    Loads the run list from disk on construction and keeps an in-memory
+    Loads the run list from storage on construction and keeps an in-memory
     index (trigger_key → run_id) for fast duplicate detection.
 
     Args:
-        pipeline_name: Used to derive the registry file name.
-        state_dir:     Directory where the JSON registry file is stored.
+        pipeline_name: Used to derive the registry identifier.
+        state_dir:     Directory where the JSON registry file is stored (used when
+                       storage is not injected).
+        storage:       Optional StorageBackend instance (e.g. JsonFileStorage or
+                       InMemoryStorage). If omitted, defaults to JsonFileStorage(state_dir).
     """
 
-    def __init__(self, pipeline_name: str, state_dir: Path) -> None:
+    def __init__(
+        self,
+        pipeline_name: str,
+        state_dir: Optional[Path] = None,
+        storage: Optional[StorageBackend] = None,
+    ) -> None:
         self._pipeline_name = pipeline_name
-        self._state_dir = state_dir
-        self._registry_file = state_dir / f"{pipeline_name}_runs.json"
+        if storage is not None:
+            self._storage = storage
+            raw_dir = getattr(storage, "state_dir", state_dir or Path("state"))
+            self._state_dir = Path(raw_dir)
+        else:
+            self._state_dir = Path(state_dir) if state_dir is not None else Path("state")
+            self._storage = JsonFileStorage(self._state_dir)
+
+        self._registry_file = self._state_dir / f"{pipeline_name}_runs.json"
         # trigger_key -> run_id
         self._index: Dict[str, str] = {}
-        # ordered run list (for the JSON file and human inspection)
+        # ordered run list (for persistence and human inspection)
         self._runs: List[LogicalRun] = []
         self._load()
+
+    @property
+    def storage(self) -> StorageBackend:
+        """The storage backend used by this registry."""
+        return self._storage
+
+    @property
+    def state_dir(self) -> Path:
+        """The state directory, if disk-backed."""
+        return self._state_dir
 
     # ------------------------------------------------------------------
     # Public API
@@ -123,6 +145,7 @@ class RunRegistry:
         trigger_key: str,
         config: PipelineConfig,
         states: Dict[str, DatasetState],
+        status: str = RUN_STATUS_TRIGGERED,
     ) -> LogicalRun:
         """Create, persist, and return a new LogicalRun for this trigger key.
 
@@ -133,6 +156,8 @@ class RunRegistry:
             trigger_key: The deterministic key derived by ``build_trigger_key``.
             config:      Pipeline configuration.
             states:      Current dataset states (versions are captured here).
+            status:      Status of the created run (RUN_STATUS_PENDING or
+                         RUN_STATUS_TRIGGERED). Defaults to RUN_STATUS_TRIGGERED.
 
         Returns:
             The newly created and persisted ``LogicalRun``.
@@ -147,11 +172,38 @@ class RunRegistry:
             pipeline_name=config.pipeline_name,
             triggered_at=_utc_now(),
             trigger_versions=trigger_versions,
+            status=status,
         )
         self._runs.append(run)
         self._index[trigger_key] = run.run_id
         self._save()
         return run
+
+    def update_run_status(self, run_id: str, status: str) -> Optional[LogicalRun]:
+        """Update the status of an existing run and persist changes to disk.
+
+        Returns the updated LogicalRun, or None if the run_id is not found.
+        """
+        for i, run in enumerate(self._runs):
+            if run.run_id == run_id:
+                updated_run = LogicalRun(
+                    run_id=run.run_id,
+                    pipeline_name=run.pipeline_name,
+                    triggered_at=run.triggered_at,
+                    trigger_versions=run.trigger_versions,
+                    status=status,
+                )
+                self._runs[i] = updated_run
+                self._save()
+                return updated_run
+        return None
+
+    def get_trigger_key_for_run(self, run_id: str) -> Optional[str]:
+        """Return the trigger_key associated with the given run_id, or None."""
+        for k, v in self._index.items():
+            if v == run_id:
+                return k
+        return None
 
     @property
     def all_runs(self) -> List[LogicalRun]:
@@ -163,70 +215,14 @@ class RunRegistry:
     # ------------------------------------------------------------------
 
     def _load(self) -> None:
-        """Load runs from disk.  No-op if the file does not exist yet."""
-        self._state_dir.mkdir(parents=True, exist_ok=True)
-        if not self._registry_file.exists():
-            return
-        try:
-            raw = self._registry_file.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise RunRegistryError(
-                f"Cannot read run registry '{self._registry_file}': {exc}"
-            ) from exc
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RunRegistryError(
-                f"Run registry '{self._registry_file}' is not valid JSON: {exc}"
-            ) from exc
-
-        for entry in data.get("runs", []):
-            run = LogicalRun.from_dict(entry)
-            trigger_key = entry.get("trigger_key", "")
-            self._runs.append(run)
-            if trigger_key:
-                self._index[trigger_key] = run.run_id
+        """Load runs from storage."""
+        runs, index = self._storage.load_runs(self._pipeline_name)
+        self._runs = runs
+        self._index = index
 
     def _save(self) -> None:
-        """Persist all runs to disk atomically, including the trigger key index."""
-        self._state_dir.mkdir(parents=True, exist_ok=True)
-        # Reconstruct the inverted index for serialisation.
-        key_for_run: Dict[str, str] = {v: k for k, v in self._index.items()}
-        payload = {
-            "pipeline_name": self._pipeline_name,
-            "saved_at": _utc_now(),
-            "runs": [
-                {**run.to_dict(), "trigger_key": key_for_run.get(run.run_id, "")}
-                for run in self._runs
-            ],
-        }
-        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
-        tmp_path: Optional[Path] = None
-
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self._state_dir,
-                prefix=f".{self._pipeline_name}_runs_",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(serialized)
-                tmp_file.flush()
-                os.fsync(tmp_file.fileno())
-
-            os.replace(tmp_path, self._registry_file)
-        except OSError as exc:
-            if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise RunRegistryError(
-                f"Cannot write run registry '{self._registry_file}': {exc}"
-            ) from exc
+        """Persist all runs to storage, including the trigger key index."""
+        self._storage.save_runs(self._pipeline_name, self._runs, self._index)
 
 
 # ---------------------------------------------------------------------------

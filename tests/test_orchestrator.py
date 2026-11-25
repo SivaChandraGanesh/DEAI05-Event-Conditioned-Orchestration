@@ -608,8 +608,11 @@ class TestSimulatedPipelineTrigger(unittest.TestCase):
             
             # Restart or just reset memory to test idempotency
             orch2 = Orchestrator(_movie_config(), state_dir)
-            # Re-apply the same versions but say the event came again
-            orch2.states["users"].version = "vold" # Force it to look like a new event to get past duplicate check
+            # Re-apply the same versions but say the event came again.
+            # Reset both version and accepted_sequence so the sequence-aware
+            # ordering check also treats the incoming v1 event as an advancement.
+            orch2.states["users"].version = "vold"
+            orch2.states["users"].accepted_sequence = None
             r_retrigger = orch2.process(make_event("users", "v1"))
             self.assertEqual(r_retrigger.outcome, OUTCOME_TRIGGERED)
             self.assertFalse(r_retrigger.run_was_new)

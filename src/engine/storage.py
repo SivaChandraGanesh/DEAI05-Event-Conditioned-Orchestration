@@ -1,0 +1,494 @@
+"""
+Storage Abstraction Layer for DEAI-05 Orchestration Engine.
+
+Provides an abstract interface (StorageBackend) and two concrete implementations:
+1. JsonFileStorage: Durable persistence using local JSON files with atomic
+   temporary file + fsync + os.replace replacement semantics.
+2. InMemoryStorage: Ephemeral, in-memory persistence with deep-copy isolation
+   for fair, zero-I/O benchmarking against polling.
+
+Design Principles:
+- Backward-compatible: JsonFileStorage matches the exact schema and file
+  locations of legacy state_store.py and run_registry.py.
+- Isolated: InMemoryStorage creates defensive copies on reads and writes to
+  prevent reference aliasing or cross-trial state leakage.
+- Instrumented: Both backends record exact read and write operation counts
+  (state_reads, state_writes, run_reads, run_writes).
+"""
+
+from abc import ABC, abstractmethod
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+
+from src.models.dataset_state import DatasetState, STATUS_MISSING
+from src.models.logical_run import LogicalRun
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+class StorageError(IOError):
+    """Base exception for storage backend operations."""
+
+
+class StateStoreError(StorageError):
+    """Raised when dataset states cannot be read from or written to storage."""
+
+
+class RunRegistryError(StorageError):
+    """Raised when run registry data cannot be read from or written to storage."""
+
+
+# ---------------------------------------------------------------------------
+# Storage Interface
+# ---------------------------------------------------------------------------
+
+class StorageBackend(ABC):
+    """Abstract interface for pipeline state and run persistence."""
+
+    @property
+    @abstractmethod
+    def mode(self) -> str:
+        """Return storage mode name: 'disk' or 'memory'."""
+        ...
+
+    @property
+    @abstractmethod
+    def is_durable(self) -> bool:
+        """Return True if storage survives process termination, False for ephemeral."""
+        ...
+
+    # --- Dataset State Operations ---
+
+    @abstractmethod
+    def initialize_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Iterable[str],
+    ) -> Dict[str, DatasetState]:
+        """Load existing states or initialize fresh MISSING states for required datasets."""
+        ...
+
+    @abstractmethod
+    def load_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Optional[Iterable[str]] = None,
+    ) -> Dict[str, DatasetState]:
+        """Load dataset states for a pipeline."""
+        ...
+
+    @abstractmethod
+    def save_state(
+        self,
+        pipeline_name: str,
+        states: Dict[str, DatasetState],
+    ) -> None:
+        """Persist current dataset states for a pipeline."""
+        ...
+
+    # --- Logical Run Operations ---
+
+    @abstractmethod
+    def load_runs(
+        self,
+        pipeline_name: str,
+    ) -> Tuple[List[LogicalRun], Dict[str, str]]:
+        """Load registered runs and index (trigger_key -> run_id) for a pipeline."""
+        ...
+
+    @abstractmethod
+    def save_runs(
+        self,
+        pipeline_name: str,
+        runs: List[LogicalRun],
+        index: Dict[str, str],
+    ) -> None:
+        """Persist registered runs and trigger_key index for a pipeline."""
+        ...
+
+    # --- I/O Metrics & Diagnostics ---
+
+    @property
+    @abstractmethod
+    def stats(self) -> Dict[str, int]:
+        """Return operation counts: state_reads, state_writes, run_reads, run_writes."""
+        ...
+
+    @abstractmethod
+    def reset_stats(self) -> None:
+        """Reset operation counters."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Helper
+# ---------------------------------------------------------------------------
+
+def _utc_now() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.now(tz=timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# JsonFileStorage Implementation
+# ---------------------------------------------------------------------------
+
+class JsonFileStorage(StorageBackend):
+    """Durable file-based persistence using atomic JSON file replacement.
+
+    Preserves exact schema, file paths, and crash-resilient temporary file +
+    fsync + os.replace() behavior from the original state_store and run_registry.
+
+    Args:
+        state_dir: Root directory for JSON state files (e.g. 'state/').
+    """
+
+    def __init__(self, state_dir: Union[Path, str]) -> None:
+        self._state_dir = Path(state_dir)
+        self._stats = {
+            "state_reads": 0,
+            "state_writes": 0,
+            "run_reads": 0,
+            "run_writes": 0,
+        }
+
+    @property
+    def mode(self) -> str:
+        return "disk"
+
+    @property
+    def is_durable(self) -> bool:
+        return True
+
+    @property
+    def state_dir(self) -> Path:
+        """The directory containing state and run files."""
+        return self._state_dir
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        d = dict(self._stats)
+        d["total_reads"] = d["state_reads"] + d["run_reads"]
+        d["total_writes"] = d["state_writes"] + d["run_writes"]
+        return d
+
+    def reset_stats(self) -> None:
+        for k in self._stats:
+            self._stats[k] = 0
+
+    def _state_file_path(self, pipeline_name: str) -> Path:
+        return self._state_dir / f"{pipeline_name}_state.json"
+
+    def _runs_file_path(self, pipeline_name: str) -> Path:
+        return self._state_dir / f"{pipeline_name}_runs.json"
+
+    def initialize_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Iterable[str],
+    ) -> Dict[str, DatasetState]:
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        state_file = self._state_file_path(pipeline_name)
+
+        if state_file.exists():
+            return self.load_state(pipeline_name, required_datasets)
+
+        states: Dict[str, DatasetState] = {
+            name: DatasetState(dataset_name=name, status=STATUS_MISSING)
+            for name in required_datasets
+        }
+        self.save_state(pipeline_name, states)
+        return states
+
+    def load_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Optional[Iterable[str]] = None,
+    ) -> Dict[str, DatasetState]:
+        self._stats["state_reads"] += 1
+        state_file = self._state_file_path(pipeline_name)
+        req = set(required_datasets) if required_datasets is not None else set()
+
+        if not state_file.exists():
+            return {
+                name: DatasetState(dataset_name=name, status=STATUS_MISSING)
+                for name in req
+            }
+
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise StateStoreError(
+                f"Cannot read state file '{state_file}': {exc}"
+            ) from exc
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise StateStoreError(
+                f"State file '{state_file}' is not valid JSON: {exc}"
+            ) from exc
+
+        states: Dict[str, DatasetState] = {}
+        for entry in data.get("datasets", []):
+            ds = DatasetState.from_dict(entry)
+            states[ds.dataset_name] = ds
+
+        for name in req:
+            if name not in states:
+                states[name] = DatasetState(dataset_name=name, status=STATUS_MISSING)
+
+        return states
+
+    def save_state(
+        self,
+        pipeline_name: str,
+        states: Dict[str, DatasetState],
+    ) -> None:
+        self._stats["state_writes"] += 1
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        state_file = self._state_file_path(pipeline_name)
+
+        payload = {
+            "pipeline_name": pipeline_name,
+            "saved_at": _utc_now(),
+            "datasets": [ds.to_dict() for ds in states.values()],
+        }
+
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        tmp_path: Optional[Path] = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._state_dir,
+                prefix=f".{pipeline_name}_state_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(serialized)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, state_file)
+        except OSError as exc:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise StateStoreError(
+                f"Cannot write state file '{state_file}': {exc}"
+            ) from exc
+
+    def load_runs(
+        self,
+        pipeline_name: str,
+    ) -> Tuple[List[LogicalRun], Dict[str, str]]:
+        self._stats["run_reads"] += 1
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        runs_file = self._runs_file_path(pipeline_name)
+
+        if not runs_file.exists():
+            return [], {}
+
+        try:
+            raw = runs_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RunRegistryError(
+                f"Cannot read run registry '{runs_file}': {exc}"
+            ) from exc
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RunRegistryError(
+                f"Run registry '{runs_file}' is not valid JSON: {exc}"
+            ) from exc
+
+        runs: List[LogicalRun] = []
+        index: Dict[str, str] = {}
+        for entry in data.get("runs", []):
+            run = LogicalRun.from_dict(entry)
+            trigger_key = entry.get("trigger_key", "")
+            runs.append(run)
+            if trigger_key:
+                index[trigger_key] = run.run_id
+
+        return runs, index
+
+    def save_runs(
+        self,
+        pipeline_name: str,
+        runs: List[LogicalRun],
+        index: Dict[str, str],
+    ) -> None:
+        self._stats["run_writes"] += 1
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        runs_file = self._runs_file_path(pipeline_name)
+
+        key_for_run: Dict[str, str] = {v: k for k, v in index.items()}
+        payload = {
+            "pipeline_name": pipeline_name,
+            "saved_at": _utc_now(),
+            "runs": [
+                {**run.to_dict(), "trigger_key": key_for_run.get(run.run_id, "")}
+                for run in runs
+            ],
+        }
+
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        tmp_path: Optional[Path] = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._state_dir,
+                prefix=f".{pipeline_name}_runs_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(serialized)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, runs_file)
+        except OSError as exc:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise RunRegistryError(
+                f"Cannot write run registry '{runs_file}': {exc}"
+            ) from exc
+
+
+# ---------------------------------------------------------------------------
+# InMemoryStorage Implementation
+# ---------------------------------------------------------------------------
+
+class InMemoryStorage(StorageBackend):
+    """Ephemeral, purely in-memory persistence layer.
+
+    Performs defensive deep-copies on every save and load to prevent accidental
+    shared mutable state between trials or external caller mutation.
+
+    Does NOT persist to the filesystem. Useful for zero-I/O benchmarking
+    against polling baselines.
+    """
+
+    def __init__(self) -> None:
+        self._states: Dict[str, Dict[str, DatasetState]] = {}
+        self._runs: Dict[str, List[LogicalRun]] = {}
+        self._indices: Dict[str, Dict[str, str]] = {}
+        self._stats = {
+            "state_reads": 0,
+            "state_writes": 0,
+            "run_reads": 0,
+            "run_writes": 0,
+        }
+
+    @property
+    def mode(self) -> str:
+        return "memory"
+
+    @property
+    def is_durable(self) -> bool:
+        return False
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        d = dict(self._stats)
+        d["total_reads"] = d["state_reads"] + d["run_reads"]
+        d["total_writes"] = d["state_writes"] + d["run_writes"]
+        return d
+
+    def reset_stats(self) -> None:
+        for k in self._stats:
+            self._stats[k] = 0
+
+    def reset(self) -> None:
+        """Clear all stored state, runs, and operation counters."""
+        self._states.clear()
+        self._runs.clear()
+        self._indices.clear()
+        self.reset_stats()
+
+    def initialize_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Iterable[str],
+    ) -> Dict[str, DatasetState]:
+        if pipeline_name in self._states:
+            return self.load_state(pipeline_name, required_datasets)
+
+        states: Dict[str, DatasetState] = {
+            name: DatasetState(dataset_name=name, status=STATUS_MISSING)
+            for name in required_datasets
+        }
+        self.save_state(pipeline_name, states)
+        return self.load_state(pipeline_name, required_datasets)
+
+    def load_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Optional[Iterable[str]] = None,
+    ) -> Dict[str, DatasetState]:
+        self._stats["state_reads"] += 1
+        req = set(required_datasets) if required_datasets is not None else set()
+
+        raw_states = self._states.get(pipeline_name, {})
+        # Return deep-copied state objects
+        result: Dict[str, DatasetState] = {
+            k: DatasetState.from_dict(v.to_dict()) for k, v in raw_states.items()
+        }
+
+        for name in req:
+            if name not in result:
+                result[name] = DatasetState(dataset_name=name, status=STATUS_MISSING)
+
+        return result
+
+    def save_state(
+        self,
+        pipeline_name: str,
+        states: Dict[str, DatasetState],
+    ) -> None:
+        self._stats["state_writes"] += 1
+        # Store deep-copied state objects to prevent external mutation
+        self._states[pipeline_name] = {
+            k: DatasetState.from_dict(v.to_dict()) for k, v in states.items()
+        }
+
+    def load_runs(
+        self,
+        pipeline_name: str,
+    ) -> Tuple[List[LogicalRun], Dict[str, str]]:
+        self._stats["run_reads"] += 1
+        raw_runs = self._runs.get(pipeline_name, [])
+        runs = [LogicalRun.from_dict(r.to_dict()) for r in raw_runs]
+        index = dict(self._indices.get(pipeline_name, {}))
+        return runs, index
+
+    def save_runs(
+        self,
+        pipeline_name: str,
+        runs: List[LogicalRun],
+        index: Dict[str, str],
+    ) -> None:
+        self._stats["run_writes"] += 1
+        self._runs[pipeline_name] = [LogicalRun.from_dict(r.to_dict()) for r in runs]
+        self._indices[pipeline_name] = dict(index)
+

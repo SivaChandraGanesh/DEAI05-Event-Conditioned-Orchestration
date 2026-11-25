@@ -7,6 +7,12 @@ from src.engine.state_store import initialize_state, load_state, save_state, Sta
 from src.engine.condition_engine import evaluate_condition, UnsupportedConditionError
 from src.engine.orchestrator import Orchestrator, UnknownDatasetError
 from src.engine.run_registry import RunRegistry, RunRegistryError, build_trigger_key
+from src.engine.storage import (
+    StorageBackend,
+    StorageError,
+    JsonFileStorage,
+    InMemoryStorage,
+)
 
 __all__ = [
     "load_pipeline_config",
@@ -22,4 +28,8 @@ __all__ = [
     "RunRegistry",
     "RunRegistryError",
     "build_trigger_key",
+    "StorageBackend",
+    "StorageError",
+    "JsonFileStorage",
+    "InMemoryStorage",
 ]
