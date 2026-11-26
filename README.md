@@ -50,8 +50,11 @@ Modern data platforms lack a lightweight, reactive dependency orchestration laye
 ## 3. Proposed Complete System Architecture
 
 > [!IMPORTANT]
-> **PROPOSED COMPLETE ARCHITECTURE (Target Production Design)**  
-> The distributed components listed below represent the complete intended platform vision. In the current prototype milestone, these distributed systems are **not yet integrated**; they are modeled and verified using standard-library in-process simulators and local JSON persistence.
+> **TARGET ARCHITECTURE VS. CURRENT SEM VII IMPLEMENTATION BOUNDARY**
+> The full distributed platform vision below spans CP1 and CP2:
+> - **Implemented in CP1 (`feature/vertical-slice`):** Core Python orchestration engine (JSON, in-memory, and ACID `PostgreSQL 16.16` `PostgresStorage`), formal O1 grammar/$K_3$/freshness/same-partition semantics (`ALL`-equivalent runtime execution), simulated `make_event()` ingestion, optional live `Apache Airflow 2.10.5` REST API v1 trigger integration (`docker/airflow/`), 6-scenario O2 benchmark harness, and a 5-scenario vertical-slice demo (`vertical_slice_demo.py`).
+> - **Deferred to CP2 / Semester VIII:** Live **Apache Kafka** distributed event bus (`AC-1`), generalized runtime dispatch for `ANY`/`AT_LEAST`/`OR`/`NOT`, cross-partition joins/compaction, FastAPI service, and **React** monitoring dashboard (`O4`).
+> - See [reports/source_to_claim_map.md](reports/source_to_claim_map.md) (Airflow `#34534` `2.4–2.8` vs `2.10.5`) and [reports/semester_vii_completion_audit.md](reports/semester_vii_completion_audit.md) for the complete Gate 1 / Gate 2 readiness audit.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -165,10 +168,10 @@ The framework condition interface is designed to support arbitrary dependency lo
 
 | Condition Type | Status | Semantics & Implementation Behavior |
 |---|:---:|---|
-| **`ALL`** | **Fully Implemented** | Evaluates to `TRIGGERED` if and only if **every** dataset declared in `PipelineConfig.required_datasets` is present in state with `status == STATUS_READY`. Returns `BLOCKED` with an explicit tuple of missing datasets if any are not ready. Implemented in [condition_engine.py](src/engine/condition_engine.py#L38-L66). |
-| **`ANY`** | **Not Implemented Yet** | Planned for Objective O3. Will trigger downstream processing when at least one required dataset becomes `READY`. Raising `UnsupportedConditionError` in current prototype. |
-| **`QUORUM`** | **Not Implemented Yet** | Planned for Objective O3. Will trigger when a threshold $M$ of $N$ dependencies are `READY` (e.g., 3 of 5 feature tables ready). |
-| **Nested Boolean** | **Not Implemented Yet** | Planned for future milestone. Will evaluate arbitrary hierarchical expressions (e.g., `(A AND B) OR (C AND D)`). |
+| **`ALL`** | **Implemented (Runtime + Evaluator)** | Evaluates to `TRIGGERED` if and only if **every** dataset declared in `PipelineConfig.required_datasets` is `READY` (and fresh when `freshness_windows_seconds` is configured), within matching partition scope (`UNPARTITIONED` or `SAME_PARTITION`). Supported by both `ALL(d1, ...)` and equivalent `d1 AND ... AND dn` rules in `Orchestrator`. |
+| **`ANY`** | **Parser / $K_3$ Evaluator Only (Guarded at Runtime)** | Tokenizer, AST, and strong Kleene three-valued evaluator (`evaluate_config_rule()`) support `ANY(...)` / `OR`; `Orchestrator` raises `UnsupportedConditionError` pending CP2 witness/epoch trigger-key runtime dispatch. |
+| **`QUORUM` (`AT_LEAST`)** | **Parser / $K_3$ Evaluator Only (Guarded at Runtime)** | `AT_LEAST(k, d1, ..., dn)` parses and evaluates via $K_3$ threshold counts in `evaluator.py`; runtime `Orchestrator` dispatch remains guarded for CP2. |
+| **Nested Boolean & `NOT`** | **Parser / $K_3$ Evaluator Only (Guarded at Runtime)** | Hierarchical `(A AND B) OR NOT C` trees parse (`NOT > AND > OR`) and evaluate in `evaluator.py`; runtime dispatch remains guarded for CP2. |
 
 ---
 
@@ -181,16 +184,16 @@ The complete test suite runs via standard Python tooling:
 ```powershell
 python -m pytest -v
 ```
-**Verified Results (November 2026):**
-- **Executable Test Files:** **14** (excluding `tests/__init__.py`)
-- **Top-Level Tests Passed:** **278** (including 4 atomic persistence tests, 27 event-ordering tests, 3 regression tests in `test_bugs.py`, 8 crash-recovery and idempotency tests in `test_crash_recovery.py`, 5 workload and trigger key tests in `test_oracle.py`, 12 scenario and report tests in `test_benchmark.py`, 10 storage abstraction and fairness tests in `test_storage.py`, and 10 real processing latency and distribution tests in `test_processing_latency.py`)
-- **Parametric Subtests Passed:** **54** (across `test_condition_engine.py`, `test_oracle.py`, and `test_benchmark.py`)
+**Verified Results (November 26, 2026 — Offline + Live PostgreSQL 16.16 + Live Apache Airflow 2.10.5):**
+- **Top-Level Tests Passed:** **441** (spanning atomic persistence, event ordering, crash recovery, oracle parity, rule lexer/parser/$K_3$ evaluator/runtime guardrails, freshness windows, same-partition isolation, PostgreSQL unit + 5 live integration concurrency tests, Airflow REST unit + 3 live integration tests, 5-scenario vertical-slice demo tests, upstream `#34534`/`2.10.5` source-reproduction tests, and O2 benchmark/latency tests)
+- **Parametric Subtests Passed:** **173**
 - **Failures:** **0**
-- **Skipped:** **0**
-- **Warnings:** **0**
-- **Execution Time:** ~38 seconds
+- **Skipped:** **0** (with `DEAI05_POSTGRES_DSN` and `DEAI05_AIRFLOW_URL` configured for the live suites; `9` live DB/Airflow/container tests skip cleanly when offline services are not configured)
 
 ### Benchmark Findings Summary (from 30-Trial Workload Sweep)
+
+> [!NOTE]
+> **Audited & Regenerated Benchmark (November 26, 2026):** After auditing `PollingBaseline`, `BenchmarkRunner`, and `oracle.py` (fixing asymmetric `save_runs()` timing in `PollingBaseline.poll()`, adding per-trial `storage.stats`/byte-size measurement, and enforcing oracle `trigger_key`/missing/unexpected-run verification across all 6 scenarios), authoritative results are published in [reports/o2_tradeoff_report.md](reports/o2_tradeoff_report.md) and [reports/benchmark_results.json](reports/benchmark_results.json) (with separate 30-run live PostgreSQL + Airflow latency evidence in [reports/live_vertical_slice_kpis.json](reports/live_vertical_slice_kpis.json)). Historical pre-audit numbers below are superseded by that report.
 
 Under identical deterministic workloads comparing event-driven dispatch to periodic polling across swept intervals ($\Delta t \in \{5\text{s}, 15\text{s}, 30\text{s}, 60\text{s}, 300\text{s}\}$):
 - **KPI-1 (Trigger Correctness):** Both approaches achieved **100.0% semantic agreement** against the independent correctness oracle ([src/baselines/oracle.py](src/baselines/oracle.py)), producing 0 false triggers and 0 false blocks across both disk and memory storage modes.
@@ -198,10 +201,11 @@ Under identical deterministic workloads comparing event-driven dispatch to perio
 - **Condition Evaluation Count:**
   - Event-driven orchestration required exactly **120 evaluations** across 30 trials (1 evaluation per event arrival).
   - The 5-second polling baseline required **361 evaluations** for the same event trace.
-  - This demonstrates a **66.8% reduction in condition evaluations** by eliminating idle evaluation loops.
+  - Event-driven performed **66.8% fewer condition evaluations** (`1 - 120/361`) than 5-second polling, while 5-second polling performed **200.8% more evaluations** (`361/120 - 1`) for identical correctness (`100.0%`).
 - **Simulated Event-to-Run Latency (KPI-3):**
   - Event-driven triggering exhibited **0.00s simulated latency** across all percentiles ($p50, p95, p99$), firing immediately when final dependencies were met.
   - Polling latency scaled directly with the polling interval ($p50 = 2.65\text{s}$ at $\Delta t = 5\text{s}$; $p50 = 249.36\text{s}$ at $\Delta t = 300\text{s}$).
+- **Zero-Denominator & KPI-5 Disclosure:** Per-scenario `late_older_version` has `0` duplicate events (`30` stale rejections) and correctly reports `N/A (0 denominator)` rather than `0.0%`. Official KPI-5 (`0–100` rubric frozen pre-O2 with 2 independent raters) remains **PENDING** due to the missed pre-O2 freeze; quantitative footprint (`tracemalloc`, byte counts, storage ops, Docker stats) is measured alongside an explicit `PROPOSED / UNAPPROVED` draft rubric in [reports/o1_engineering_contract.md](reports/o1_engineering_contract.md).
 
 ### Critical Benchmark Limitations & Methodological Disclaimers
 1. **Simulated vs. Real-World Latency:** Latency metrics are calculated within a **discrete-event mathematical simulation** based on synthetic event timestamp offsets. They **do not represent real-world network, broker, or container latency**.
@@ -213,15 +217,12 @@ Under identical deterministic workloads comparing event-driven dispatch to perio
 
 ## 7. Known Limitations
 
-The current prototype is designed to prove the core orchestration mechanism. The following limitations are explicitly recognized:
+The current prototype proves the core orchestration and persistence mechanisms. The following boundaries are explicitly recognized:
 
-1. **Single-File Atomicity vs. Multi-File Transaction:** State and run files are each written atomically via temporary files, `fsync()`, and `os.replace()`, preventing mid-write corruption of individual files. Restart recovery and pending-run reconciliation handle crash recovery across execution cycles (see Section 7b). However, the prototype does not provide a multi-file transaction or write-ahead log (WAL) spanning both `*_state.json` and `*_runs.json` simultaneously.
-2. **No Concurrency Protection:** The prototype does not implement multi-process file locking (e.g. `fcntl` or `msvcrt`) or database transactions. Concurrent orchestrator processes accessing the same state directory would face race conditions.
-3. **Lack of Version Monotonicity (Legacy Path):** When producers do not supply sequence numbers, dataset versions are treated as opaque strings and older string versions arriving after newer ones are accepted by the legacy fallback path (see Section 7a for sequence-aware ordering). This is documented as a known limitation for sequence-unaware producers.
-4. **No Version Freshness / TTL:** Event timestamps are recorded as informational metadata; there is no automatic expiration or time-to-live (TTL) for ready states.
-5. **Simulated Adapters:** Ingestion is performed via in-memory simulation (`make_event`), and pipeline execution is stubbed (`"SIMULATED_PIPELINE_TRIGGER"`).
-6. **No Distributed Infrastructure:** Apache Kafka, PostgreSQL, Apache Airflow, React, and Docker are **not yet integrated**.
-7. **CLI-Only Interface:** System monitoring is currently available solely via terminal stdout printouts.
+1. **JSON Storage vs. PostgreSQL ACID Locking:** `JsonFileStorage` uses per-file temporary writes (`fsync()` + `os.replace()`) without OS file locks and is intended for single-process execution. Multi-writer concurrency and atomic state + run transitions are provided by optional `PostgresStorage` (`deai_pipeline_scopes FOR UPDATE`).
+2. **Legacy Unsequenced Fallback:** When producers omit `sequence` on legacy streams, older arbitrary string versions cannot be ranked chronologically without prior sequence boundaries (`STALE_EVENT` requires sequence tracking).
+3. **Ingestion Transport Boundary (`AC-1`):** Upstream ingestion uses deterministic `make_event()` simulation; Apache Kafka broker consumer-group integration is deferred to Semester VIII (CP2).
+4. **Live Orchestrator Execution vs. UI Monitoring (`O4`):** Optional `PostgreSQL 16.16` and `Apache Airflow 2.10.5` live integrations are implemented (`vertical_slice_demo.py`); FastAPI telemetry endpoints, React UI, `NT-5` schema drift, and full column/sink lineage remain deferred to CP2.
 
 ---
 
@@ -423,36 +424,36 @@ Implemented in Task 6 (November 2026). The benchmark suite and core engine now f
 - **Polling (Trigger Tick):** Start on entry to `PollingBaseline.poll()` tick, stop upon condition satisfaction and `TriggerRecord` creation.
 - **Exclusion Policy:** Stale events, duplicate events, and crash-recovery reconciliations (`reconcile_pending_runs()` and restart redelivery) are measured for diagnostic visibility on `ProcessResult.processing_latency_ms`, but are strictly excluded from the normal trigger-latency sample population.
 
-### Measured Empirical Latency Distribution (KPI-3b)
+### Measured Empirical Latency Distribution (KPI-3b, Regenerated November 26, 2026)
 
-Across 30 deterministic trials per condition:
+Across 30 deterministic trials per condition (`5` warmup, `seed=42`):
 
 | Approach / Condition | Storage Mode | Sample Count | Mean ($ms$) | Min ($ms$) | Max ($ms$) | p50 ($ms$) | p95 ($ms$) | p99 ($ms$) |
 |---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Event-Driven** | `disk` (`JsonFileStorage`) | `30` | `13.134` | `11.654` | `18.221` | `12.982` | `15.338` | `17.656` |
-| **Polling (5s)** | `disk` (`JsonFileStorage`) | `30` | `6.312` | `5.175` | `9.672` | `5.913` | `8.488` | `9.377` |
-| **Polling (30s)** | `disk` (`JsonFileStorage`) | `30` | `6.294` | `4.994` | `8.455` | `5.922` | `8.212` | `8.423` |
-| **Polling (300s)** | `disk` (`JsonFileStorage`) | `30` | `6.110` | `4.894` | `8.718` | `5.867` | `8.452` | `8.683` |
-| **Event-Driven** | `memory` (`InMemoryStorage`) | `30` | `0.310` | `0.280` | `0.459` | `0.300` | `0.374` | `0.439` |
-| **Polling (5s)** | `memory` (`InMemoryStorage`) | `30` | `0.123` | `0.101` | `0.258` | `0.111` | `0.187` | `0.244` |
-| **Polling (30s)** | `memory` (`InMemoryStorage`) | `30` | `0.121` | `0.091` | `0.260` | `0.108` | `0.179` | `0.238` |
+| **Event-Driven** | `disk` (`JsonFileStorage`) | `30` | `14.004` | `12.037` | `20.380` | `13.710` | `16.868` | `19.615` |
+| **Polling (5s)** | `disk` (`JsonFileStorage`) | `30` | `15.576` | `13.015` | `28.252` | `14.535` | `19.899` | `26.221` |
+| **Polling (30s)** | `disk` (`JsonFileStorage`) | `30` | `14.722` | `12.773` | `24.901` | `14.012` | `19.119` | `23.406` |
+| **Polling (300s)** | `disk` (`JsonFileStorage`) | `30` | `14.133` | `12.633` | `18.614` | `13.700` | `15.976` | `17.888` |
+| **Event-Driven** | `memory` (`InMemoryStorage`) | `30` | `0.585` | `0.499` | `0.825` | `0.558` | `0.746` | `0.804` |
+| **Polling (5s)** | `memory` (`InMemoryStorage`) | `30` | `0.504` | `0.437` | `0.730` | `0.478` | `0.652` | `0.713` |
+| **Polling (30s)** | `memory` (`InMemoryStorage`) | `30` | `0.496` | `0.443` | `0.844` | `0.477` | `0.576` | `0.767` |
 
 ### Architectural Insights from KPI-3b
 
-1. **Storage I/O Impact:** In disk mode, event-driven processing latency ($p50 \approx 12.98\text{ ms}$) reflects **two sequential atomic disk writes** (`save_state` followed by `create_run(status="PENDING")`), both requiring `tempfile` creation, OS buffer flush, `os.fsync()`, and atomic `os.replace()`. Polling ($p50 \approx 5.91\text{ ms}$) performs only one atomic run write on trigger.
-2. **Algorithmic Latency (Memory Mode):** In zero-I/O memory mode, event-driven processing latency is **$0.300\text{ ms}$ ($p50$)**, confirming that core evaluation, staleness validation, and run registration execute in well under half a millisecond.
+1. **Storage I/O Parity Impact:** In disk mode, event-driven processing latency (`p50 = 13.710 ms`) reflects `save_state` + `PENDING` `create_run` atomic syncs (`tempfile` + `os.fsync()` + `os.replace()`), while `PollingBaseline.poll()` (`p50 = 14.535 ms` at `5s`) also flushes changed state and persists the `TRIGGERED` run before stopping `perf_counter()`.
+2. **Algorithmic Latency (Memory Mode):** In zero-I/O memory mode, event-driven processing latency is **`0.558 ms` ($p50$)** (`0.478 ms` for 5s polling), confirming that core evaluation, staleness validation, and run registration execute sub-millisecond.
 3. **Statistical Invariant Preservation:** Percentile calculations use standard linear interpolation ($R_i = \frac{P}{100}(N-1)$), mathematically guaranteeing $p50 \le p95 \le p99$ and robustly handling empty/single-sample inputs without fabricated zeros. Empty latency distributions return `count=0` and explicit `null` fields (rendered as `NOT MEASURED`).
 
 ---
 
 ## 7f. Condition Rule Language, Evaluator, Freshness, Partitions & O1 Contract
 
-Documented in [reports/o1_engineering_contract.md](reports/o1_engineering_contract.md), [reports/condition_rule_grammar_draft.md](reports/condition_rule_grammar_draft.md), [reports/event_time_freshness_contract.md](reports/event_time_freshness_contract.md), and [reports/partition_state_contract.md](reports/partition_state_contract.md):
+Documented in [reports/o1_engineering_contract.md](reports/o1_engineering_contract.md), [reports/condition_rule_grammar_draft.md](reports/condition_rule_grammar_draft.md), [reports/event_time_freshness_contract.md](reports/event_time_freshness_contract.md), [reports/partition_state_contract.md](reports/partition_state_contract.md), [reports/source_to_claim_map.md](reports/source_to_claim_map.md), and [reports/semester_vii_completion_audit.md](reports/semester_vii_completion_audit.md):
 
 > [!NOTE]
 > **RUNTIME SUBSET VS. GENERALIZED DISPATCH BOUNDARY:**
-> - **Implemented:** Rule tokenizer, immutable AST, recursive-descent parser, static validation (`ERR_GRAM_001`–`ERR_GRAM_010`), strong Kleene three-valued evaluator (`evaluator.py`), freshness windows (`freshness.py`), same-partition state/ordering/recovery (`partition_mode="SAME_PARTITION"`), and `Orchestrator` runtime execution of `ALL`-equivalent `condition_rule` expressions (`ALL(required...)`, single-dataset `d`, non-duplicate `d1 AND ... AND dn` matching `required_datasets`).
-> - **Pending:** Generalized runtime dispatch and witness/epoch trigger keys for `ANY`, `AT_LEAST`, `OR`, and `NOT` (still supported in standalone `evaluate_config_rule()`, explicitly rejected in `Orchestrator` prior to storage mutation), cross-partition joins, Kafka/Airflow/PostgreSQL integrations, and non-code O1 governance/lineage evidence; Objective O1 is **not yet claimed fully complete**.
+> - **Implemented:** Rule tokenizer, immutable AST, recursive-descent parser, static validation (`ERR_GRAM_001`–`ERR_GRAM_010`), strong Kleene three-valued evaluator (`evaluator.py`), freshness windows (`freshness.py`), same-partition state/ordering/recovery (`partition_mode="SAME_PARTITION"`), `Orchestrator` runtime execution of `ALL`-equivalent `condition_rule` expressions, plus governance contracts (`source_to_claim_map.md`, stakeholder/risk/schema/lineage/evidence manifest).
+> - **Pending / Deferred to CP2:** Generalized runtime dispatch and witness/epoch trigger keys for `ANY`, `AT_LEAST`, `OR`, and `NOT` (guarded in `Orchestrator` prior to storage mutation), cross-partition joins/compaction, Apache Kafka (`AC-1`), FastAPI/React (`O4`), `NT-5` schema drift, and supervisor freeze + 2-rater scoring for `KPI-5` (`o1_engineering_contract.md` Section 22).
 
 Key aspects implemented and tested include:
 - **EBNF Grammar & Recursive-Descent Parser:** Deterministic tokenizer and parser supporting dataset references, Boolean operators (`NOT > AND > OR`, with chained unary `NOT`), grouping parentheses, and flat combinators (`ALL`, `ANY`, `AT_LEAST(k, d1, ..., dn)`).
@@ -460,6 +461,7 @@ Key aspects implemented and tested include:
 - **Freshness Windows & Event-Time Semantics ([reports/event_time_freshness_contract.md](reports/event_time_freshness_contract.md)):** Optional per-dataset `freshness_windows_seconds` in configs with strict timezone-aware UTC normalization, deterministic clock injection (`clock` / `evaluation_time`), pre-mutation rejection of invalid/future incoming events, inclusive `0 <= age_seconds <= window_seconds` readiness checks integrated into both `ALL` orchestration (`PipelineDecision.expired_datasets` / `future_datasets`) and `evaluate_config_rule()`, plus startup recovery protection preserving existing `PENDING` runs while blocking new run creation from expired snapshots.
 - **Partition-Aware Event-State & Ordering ([reports/partition_state_contract.md](reports/partition_state_contract.md)):** Optional `partition_mode` (`"UNPARTITIONED"` default or `"SAME_PARTITION"`) with explicit `partition_key` on `DatasetEvent`, `DatasetState`, `LogicalRun`, `PipelineDecision`, and `RuleEvaluationResult`; unambiguous tuple-keyed state storage (`(dataset_name, partition_key)`); independent per-partition sequence tracking allowing older-partition backfills without cross-partition interference; deterministic per-partition trigger keys and startup recovery; and single-partition slicing in `evaluate_config_rule()`.
 - **Backward-Compatible Configuration Integration:** Optional `condition_rule`, `freshness_windows_seconds`, and `partition_mode` fields in JSON configs and `PipelineConfig` (validated at load/construction time against `required_datasets`, rejecting legacy `"ALL"` + `condition_rule` conflicts), with strict runtime guards preserving legacy unpartitioned `ALL` orchestration and the O2 benchmark/oracle baseline (which reject freshness/partitioned configs explicitly).
+- **Optional PostgreSQL Transactional Backend ([reports/postgres_persistence_contract.md](reports/postgres_persistence_contract.md)):** `PostgresStorage` ([src/adapters/postgres_storage.py](src/adapters/postgres_storage.py)) and [postgres_schema.sql](src/adapters/sql/postgres_schema.sql) provide ACID single-transaction state + `PENDING` run persistence with `deai_pipeline_scopes` row locking (`FOR UPDATE`), parameterized SQL, and optional `psycopg[binary]` isolation in [requirements-postgres.txt](requirements-postgres.txt). Real external Kafka/Airflow execution remains simulated and pending.
 
 ---
 
@@ -514,9 +516,64 @@ python demo.py --config config/ecommerence.json
 - Subsequent dataset version advancement triggering a distinct, idempotent logical run.
 
 ### Running the Automated Test Suite
-Execute all 277 unit, integration, and benchmark tests (with 54 subtests):
+Execute all unit, rule-language, freshness, partition, benchmark, and mocked DB tests:
 ```powershell
 python -m pytest -v
+```
+
+### Optional PostgreSQL Persistence & Live Integration Tests
+Install optional `psycopg` (`psycopg 3.3.9` tested with `PostgreSQL 16.16` and `pytest 9.2.0`) in an isolated `.venv` (never required for stdlib JSON/in-memory execution), start an isolated test PostgreSQL instance (for example via Docker bound only to `127.0.0.1:5433`), set session-only `DEAI05_POSTGRES_DSN`, and run live + full suites:
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements-postgres.txt pytest
+docker run -d --name deai05-pg-test -e POSTGRES_USER=deai05_test -e POSTGRES_PASSWORD=<temp_pw> -e POSTGRES_DB=deai05_test -p 127.0.0.1:5433:5432 postgres:16-alpine
+$env:DEAI05_POSTGRES_DSN = "postgresql://deai05_test:<temp_pw>@127.0.0.1:5433/deai05_test"
+.\.venv\Scripts\python -m pytest tests/test_postgres_integration.py -v
+.\.venv\Scripts\python -m pytest -q
+```
+See [reports/postgres_persistence_contract.md](reports/postgres_persistence_contract.md) for schema constraints, `deai_pipeline_scopes` row locking (`FOR UPDATE`), rollback verification, concurrent `PENDING` dispatch idempotency requirements for Airflow (`dag_run_id = run_id`), and remaining external boundaries.
+
+### Optional Apache Airflow REST API Trigger & Live Integration Tests
+Core orchestration (`src/engine/`, `src/models/`, `src/baselines/`) stays 100% Python stdlib-only and defaults to the simulated trigger stub (`src/adapters/pipeline_trigger.py`). To opt into real **Apache Airflow `2.10.5`** dispatch over REST API v1 (`/api/v1`), pass `Orchestrator(..., pipeline_trigger=AirflowTriggerAdapter(...))` and run the isolated reproducible stack (kept separate from the DEAI-05 orchestration PostgreSQL instance on `127.0.0.1:5433`):
+```powershell
+docker compose -f docker/airflow/docker-compose.yml up -d
+$env:DEAI05_AIRFLOW_URL = "http://127.0.0.1:8081"
+$env:DEAI05_AIRFLOW_USER = "airflow"
+$env:DEAI05_AIRFLOW_PASSWORD = "<demo_or_env_password>"
+$env:DEAI05_AIRFLOW_DAG_ID = "deai05_movie_analytics_demo"
+.\.venv\Scripts\python -m pytest tests/test_airflow_trigger.py tests/test_airflow_integration.py -v
+```
+- **Deterministic Idempotency:** `dag_run_id` is pinned directly to `logical_run.run_id`, with `conf` carrying `pipeline_name`, `logical_run_id`, `dataset_versions`, `partition_key`, and `trigger_key`.
+- **Verified Conflict & Timeout Reconciliation:** HTTP `409 Conflict` or request timeouts never succeed blindly; `AirflowTriggerAdapter` reads back `GET /api/v1/dags/{dag_id}/dagRuns/{dag_run_id}` and verifies payload equivalence before reconciling `AIRFLOW_DAG_RUN_RECONCILED` (raising `AirflowMetadataConflictError` on mismatch).
+- **Acceptance vs. Execution Boundary:** Transitioning `PENDING -> TRIGGERED` records verified Airflow REST API DAG-run acceptance; downstream task scheduling (`queued -> running -> success/failed`) executes asynchronously in Airflow's `LocalExecutor`.
+- **Resource Footprint (Docker Desktop on Windows):** Airflow stack consumes ~`1.31 GiB` combined RAM (`airflow-webserver` `902.8 MiB`, `airflow-scheduler` `354.8 MiB`, `airflow-postgres` `56.62 MiB`).
+- See [reports/airflow_integration_contract.md](reports/airflow_integration_contract.md) for endpoint contracts, live task log evidence, combined PostgreSQL + Airflow recovery verification, and remaining boundaries.
+
+### End-to-End Vertical Slice Quick-Start (Scenarios A–E)
+Run the full five-scenario demonstration (dependency control, replay/stale protection, partition isolation, freshness windows, and PostgreSQL `PENDING` → Airflow crash recovery) from a fresh checkout using simulated `make_event` ingestion + real PostgreSQL + real Apache Airflow `2.10.5`:
+```powershell
+# 1. Create virtual environment & install PostgreSQL driver
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements-postgres.txt pytest
+
+# 2. Start isolated PostgreSQL (127.0.0.1:5433) and Airflow Compose stack (127.0.0.1:8081)
+docker run -d --name deai05-pg-test -e POSTGRES_USER=deai05_test -e POSTGRES_PASSWORD=<temp_pw> -e POSTGRES_DB=deai05_test -p 127.0.0.1:5433:5432 postgres:16-alpine
+docker compose -f docker/airflow/docker-compose.yml up -d
+
+# 3. Export session credentials & run the vertical-slice demonstration
+$env:DEAI05_POSTGRES_DSN = "postgresql://deai05_test:<temp_pw>@127.0.0.1:5433/deai05_test"
+$env:DEAI05_AIRFLOW_URL = "http://127.0.0.1:8081"
+$env:DEAI05_AIRFLOW_USER = "airflow"
+$env:DEAI05_AIRFLOW_PASSWORD = "<airflow_password>"
+$env:DEAI05_AIRFLOW_DAG_ID = "deai05_movie_analytics_demo"
+.\.venv\Scripts\python vertical_slice_demo.py
+```
+Outputs sanitized machine-readable and human-readable reports to [reports/vertical_slice_evidence.json](reports/vertical_slice_evidence.json) and [reports/vertical_slice_verification.md](reports/vertical_slice_verification.md) using unique pipeline namespaces per invocation so existing database rows and Airflow DAG-run history are preserved. Legacy offline `python demo.py --config config/movie_analytics.json` remains unchanged.
+
+To reproduce the separate 30-repetition live PostgreSQL + Apache Airflow latency/resource measurements and regenerate audited O2 + live KPI evidence:
+```powershell
+.\.venv\Scripts\python vertical_slice_demo.py --measure-live-kpis --live-repetitions 30 --live-warmup 3 --live-kpis-out reports/live_vertical_slice_kpis.json
+.\.venv\Scripts\python -m src.baselines.benchmark_runner --config config/movie_analytics.json --trials 30 --warmup 5 --seed 42 --storage-mode both --live-kpis-json reports/live_vertical_slice_kpis.json
 ```
 
 ---
@@ -527,7 +584,8 @@ python -m pytest -v
 DEAI05-Prototype/
 ├── .gitignore                      # Exclusion rules for caches, venvs, and runtime state
 ├── README.md                       # Comprehensive architecture and progress documentation
-├── demo.py                         # Generic, configuration-driven CLI demonstration
+├── demo.py                         # Generic, configuration-driven offline CLI demonstration
+├── vertical_slice_demo.py          # Reproducible end-to-end PostgreSQL + Airflow vertical slice CLI
 ├── config/                         # Pipeline configuration definitions (JSON)
 │   ├── banking_fraud.json          # Fraud detection pipeline configuration
 │   ├── ecommerence.json            # E-commerce pipeline configuration
@@ -618,7 +676,7 @@ The project is structured around progressive milestones moving from the verified
 - Implement at-least-once message acknowledgment paired with database transaction commits.
 
 ### Phase 4: Production Pipeline Execution & Monitoring (Objective O5)
-- Replace `src/adapters/pipeline_trigger.py` with genuine HTTP client calls to the **Apache Airflow REST API** (`/api/v1/dags/{dag_id}/dagRuns`).
+- Implement optional HTTP REST API trigger adapter (`src/adapters/airflow_trigger.py`) for **Apache Airflow `2.10.5`** (`/api/v1/dags/{dag_id}/dagRuns`) with reproducible **Docker Compose** Airflow stack (`docker/airflow/`) and verified PostgreSQL + Airflow live tests, while keeping `pipeline_trigger.py` stub for offline deterministic runs (Completed).
 - Implement an event-driven monitoring API (via FastAPI) to expose dependency DAG status.
 - Build a **React** web dashboard providing real-time visual DAG monitoring and blocked dependency inspection.
-- Package the complete architecture into **Docker Compose** service definitions for multi-container deployment.
+- Package the complete architecture (Kafka + FastAPI + React + Airflow + PostgreSQL) into unified **Docker Compose** service definitions for multi-container deployment.

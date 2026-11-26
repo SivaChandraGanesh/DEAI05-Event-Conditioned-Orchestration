@@ -423,6 +423,61 @@ class TestBenchmarkRunnerScenarios(unittest.TestCase):
         self.assertIn("## 8. Hard-Case Benchmark Scenarios & Independent Oracle Verification", report)
         self.assertIn("in_order", report)
         self.assertIn("Polling Baseline Crash-Restart Limitation", report)
+        self.assertIn("KPI-5", report)
+        self.assertIn("KPI-6", report)
+
+    def test_storage_ops_footprint_and_oracle_run_verification(self) -> None:
+        from src.baselines.benchmark_runner import _count_exact_duplicate_events
+        from src.baselines.polling_baseline import make_timed_event
+
+        # New dataset versions must NOT be counted as duplicate events
+        ver_upgrade = [
+            make_timed_event(1.0, "users", "v1", sequence=1),
+            make_timed_event(2.0, "users", "v2", sequence=2),
+        ]
+        self.assertEqual(_count_exact_duplicate_events(ver_upgrade), 0)
+        dup_replay = [
+            make_timed_event(1.0, "users", "v1", sequence=1),
+            make_timed_event(2.0, "users", "v1", sequence=1),
+        ]
+        self.assertEqual(_count_exact_duplicate_events(dup_replay), 1)
+
+        runner = BenchmarkRunner(
+            config=self.config,
+            polling_intervals=[5.0, 300.0],
+            trials_per_condition=3,
+            base_seed=42,
+            warmup_trials=0,
+        )
+        suite = runner.run_suite()
+        ed = suite.event_driven
+        self.assertEqual(ed.run_verification["expected_runs"], 3)
+        self.assertEqual(ed.run_verification["matched_runs"], 3)
+        self.assertEqual(ed.run_verification["missing_runs"], 0)
+        self.assertEqual(ed.run_verification["unexpected_runs"], 0)
+        self.assertGreater(ed.resource_profile.state_bytes_avg, 0)
+        self.assertGreater(ed.resource_profile.runs_bytes_avg, 0)
+        p5_writes = suite.polling_sweeps["polling_5s"].resource_profile.storage_ops["totals"]["state_writes"]
+        p300_writes = suite.polling_sweeps["polling_300s"].resource_profile.storage_ops["totals"]["state_writes"]
+        self.assertLessEqual(p300_writes, p5_writes)
+
+        late_sc = runner.benchmark_scenario("late_older_version", storage_mode="disk")
+        self.assertEqual(late_sc["expected_runs"], 3)
+        self.assertEqual(late_sc["event_driven"]["matched_runs"], 3)
+        self.assertEqual(late_sc["event_driven"]["missing_runs"], 0)
+        self.assertEqual(late_sc["event_driven"]["unexpected_runs"], 0)
+        self.assertEqual(late_sc["event_driven"]["duplicate_events_ingested"], 0)
+        self.assertEqual(late_sc["event_driven"]["stale_events_rejected"], 3)
+        self.assertIsNone(late_sc["event_driven"]["duplicate_rate_per_duplicate_event"])
+        self.assertEqual(late_sc["polling"]["polling_5s"]["matched_runs"], 3)
+
+    def test_kpi2_zero_denominator_returns_none_not_zero_percent(self) -> None:
+        from src.baselines.benchmark_runner import _compute_rate_pct, _fmt_pct
+
+        self.assertIsNone(_compute_rate_pct(0, 0))
+        self.assertEqual(_fmt_pct(None), "`N/A (0 denominator)`")
+        self.assertEqual(_compute_rate_pct(0, 10), 0.0)
+        self.assertEqual(_fmt_pct(0.0), "`0.00%`")
 
 
 if __name__ == "__main__":

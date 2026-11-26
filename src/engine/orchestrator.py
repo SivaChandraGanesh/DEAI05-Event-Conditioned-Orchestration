@@ -58,11 +58,12 @@ What is NOT done here
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
 
 from src.adapters.pipeline_trigger import trigger_pipeline
 from src.engine.condition_engine import (
@@ -188,10 +189,12 @@ class Orchestrator:
         state_dir: Optional[Path] = None,
         storage: Optional[StorageBackend] = None,
         clock: Optional[Callable[[], datetime]] = None,
+        pipeline_trigger: Optional[Any] = None,
     ) -> None:
         self._ensure_supported_orchestration_config(config)
         self._config = config
         self._clock = clock
+        self._pipeline_trigger = pipeline_trigger
         if storage is not None:
             self._storage = storage
             raw_dir = getattr(storage, "state_dir", state_dir or Path("state"))
@@ -246,6 +249,8 @@ class Orchestrator:
                 f"Pipeline '{self._config.pipeline_name}' is partition-aware; "
                 f"use partition_states or get_partition_states(partition_key)."
             )
+        if self._storage.supports_transactions:
+            self._sync_partition_states_from_storage()
         return {
             ds_name: DatasetState.from_dict(ds.to_dict())
             for (ds_name, pk), ds in self._partition_states.items()
@@ -255,6 +260,8 @@ class Orchestrator:
     @property
     def partition_states(self) -> Dict[Tuple[str, str], DatasetState]:
         """Defensive deep-copied snapshot of all known partitioned dataset states."""
+        if self._storage.supports_transactions:
+            self._sync_partition_states_from_storage()
         return {
             (ds_name, pk): DatasetState.from_dict(ds.to_dict())
             for (ds_name, pk), ds in self._partition_states.items()
@@ -270,18 +277,36 @@ class Orchestrator:
         validated_pk = validate_partition_key(partition_key)
         if validated_pk is None:
             raise ValueError("partition_key must be a non-empty string.")
+        if self._storage.supports_transactions:
+            self._sync_partition_states_from_storage()
         return {
             name: DatasetState.from_dict(st.to_dict())
             for name, st in self._scope_states_for(validated_pk).items()
         }
 
-    def _scope_states_for(
-        self, partition_key: Optional[str]
+    def _sync_partition_states_from_storage(self) -> None:
+        """Refresh local state snapshot from authoritative transactional storage."""
+        if self._config.is_partitioned:
+            self._partition_states = self._storage.load_partitioned_state(
+                self._config.pipeline_name
+            )
+        else:
+            loaded = self._storage.load_state(
+                self._config.pipeline_name, self._config.required_datasets
+            )
+            self._partition_states = {
+                (ds_name, None): st for ds_name, st in loaded.items()
+            }
+
+    def _build_scoped_states(
+        self,
+        source_states: Dict[PartitionStateKey, DatasetState],
+        partition_key: Optional[str],
     ) -> Dict[str, DatasetState]:
-        """Build the dataset state mapping for a single partition scope."""
+        """Build a single-partition DatasetState mapping from ``source_states``."""
         scoped: Dict[str, DatasetState] = {}
         for name in sorted(self._config.required_datasets):
-            existing = self._partition_states.get((name, partition_key))
+            existing = source_states.get((name, partition_key))
             if existing is not None:
                 scoped[name] = existing
             else:
@@ -291,6 +316,12 @@ class Orchestrator:
                     partition_key=partition_key,
                 )
         return scoped
+
+    def _scope_states_for(
+        self, partition_key: Optional[str]
+    ) -> Dict[str, DatasetState]:
+        """Build the dataset state mapping for a single partition scope."""
+        return self._build_scoped_states(self._partition_states, partition_key)
 
     @property
     def run_registry(self) -> RunRegistry:
@@ -317,21 +348,57 @@ class Orchestrator:
         """Structured diagnostic records from the latest reconciliation pass."""
         return list(self._startup_recovery_results)
 
-    def _dispatch_and_mark_triggered(self, run: LogicalRun) -> tuple[LogicalRun, str]:
-        """Dispatch an existing PENDING logical run and mark it TRIGGERED on success."""
-        if run.partition_key is None:
-            trigger_result = trigger_pipeline(
-                self._config.pipeline_name,
-                run.run_id,
-                run.trigger_versions,
-            )
-        else:
-            trigger_result = trigger_pipeline(
+    def _invoke_trigger_adapter(
+        self,
+        run: LogicalRun,
+        *,
+        trigger_key: Optional[str] = None,
+    ) -> str:
+        """Invoke the downstream pipeline trigger adapter without holding DB locks."""
+        if self._pipeline_trigger is not None:
+            if hasattr(self._pipeline_trigger, "trigger") and callable(
+                self._pipeline_trigger.trigger
+            ):
+                return self._pipeline_trigger.trigger(
+                    self._config.pipeline_name,
+                    run.run_id,
+                    run.trigger_versions,
+                    partition_key=run.partition_key,
+                    trigger_key=trigger_key,
+                )
+            return self._pipeline_trigger(
                 self._config.pipeline_name,
                 run.run_id,
                 run.trigger_versions,
                 partition_key=run.partition_key,
+                trigger_key=trigger_key,
             )
+        if run.partition_key is None:
+            return trigger_pipeline(
+                self._config.pipeline_name,
+                run.run_id,
+                run.trigger_versions,
+            )
+        return trigger_pipeline(
+            self._config.pipeline_name,
+            run.run_id,
+            run.trigger_versions,
+            partition_key=run.partition_key,
+        )
+
+    def _dispatch_and_mark_triggered(
+        self,
+        run: LogicalRun,
+        *,
+        trigger_key: Optional[str] = None,
+    ) -> tuple[LogicalRun, str]:
+        """Dispatch an existing PENDING logical run and mark it TRIGGERED on success."""
+        resolved_key = (
+            trigger_key
+            if trigger_key is not None
+            else self._run_registry.get_trigger_key_for_run(run.run_id)
+        )
+        trigger_result = self._invoke_trigger_adapter(run, trigger_key=resolved_key)
         updated = self._run_registry.update_run_status(
             run.run_id, RUN_STATUS_TRIGGERED
         )
@@ -374,6 +441,9 @@ class Orchestrator:
         results: List[StartupRecoveryRecord] = []
 
         self._ensure_supported_orchestration_config(self._config)
+
+        if self._storage.supports_transactions:
+            return self._reconcile_pending_runs_transactional(raise_on_error=raise_on_error)
 
         # Step 1 — Reconcile existing PENDING runs first to preserve run IDs.
         for run in self._run_registry.all_runs:
@@ -461,7 +531,7 @@ class Orchestrator:
                     )
                     if created_run.status != RUN_STATUS_TRIGGERED:
                         final_run, trigger_result = self._dispatch_and_mark_triggered(
-                            created_run
+                            created_run, trigger_key=trigger_key
                         )
                         reconciled.append(final_run)
                         results.append(
@@ -506,6 +576,170 @@ class Orchestrator:
         self._startup_recovery_results = results
         return reconciled
 
+    def _reconcile_pending_runs_transactional(
+        self, raise_on_error: bool = False
+    ) -> List[LogicalRun]:
+        """Crash-safe startup reconciliation backed by transactional DB storage."""
+        reconciled: List[LogicalRun] = []
+        results: List[StartupRecoveryRecord] = []
+        pipeline = self._config.pipeline_name
+
+        # Step 1 — Load PENDING runs inside a short transaction, exit lock before dispatch.
+        with self._storage.transaction(pipeline) as tx:
+            pending_runs = tx.find_pending_runs(pipeline)
+
+        self._run_registry.reload()
+        for run in pending_runs:
+            trigger_key = self._run_registry.get_trigger_key_for_run(run.run_id) or ""
+            try:
+                trigger_result = self._invoke_trigger_adapter(run, trigger_key=trigger_key)
+                with self._storage.transaction(pipeline) as tx:
+                    updated = tx.update_run_status(pipeline, run.run_id, RUN_STATUS_TRIGGERED)
+                final_run = updated or run
+                reconciled.append(final_run)
+                results.append(
+                    StartupRecoveryRecord(
+                        status=RECOVERY_STATUS_RECOVERED,
+                        recovery_kind=RECOVERY_KIND_PENDING_RUN,
+                        trigger_key=trigger_key,
+                        run_id=final_run.run_id,
+                        trigger_result=trigger_result,
+                    )
+                )
+            except Exception as exc:
+                results.append(
+                    StartupRecoveryRecord(
+                        status=RECOVERY_STATUS_FAILED,
+                        recovery_kind=RECOVERY_KIND_PENDING_RUN,
+                        trigger_key=trigger_key,
+                        run_id=run.run_id,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                logger.error(
+                    "Startup recovery failed for pending run_id=%s pipeline=%s: %s",
+                    run.run_id,
+                    pipeline,
+                    exc,
+                )
+                if raise_on_error:
+                    self._startup_recovery_results = results
+                    self._run_registry.reload()
+                    raise
+
+        # Step 2 — Commit PENDING intents for satisfied persisted states lacking a run,
+        # then invoke external adapter outside the DB lock.
+        if self._config.trigger_condition == "ALL" or self._config.has_condition_rule:
+            eval_time = (
+                resolve_evaluation_time(self._clock)
+                if self._config.has_freshness_windows
+                else None
+            )
+            newly_pending: List[Tuple[LogicalRun, str]] = []
+            with self._storage.transaction(pipeline) as tx:
+                db_states = tx.load_partitioned_state(
+                    pipeline,
+                    None if self._config.is_partitioned else self._config.required_datasets,
+                )
+                partition_scopes: List[Optional[str]] = (
+                    sorted(
+                        {
+                            pk
+                            for (_, pk) in db_states.keys()
+                            if pk is not None
+                        }
+                    )
+                    if self._config.is_partitioned
+                    else [None]
+                )
+                for pk in partition_scopes:
+                    scope_states = self._build_scoped_states(db_states, pk)
+                    decision = evaluate_condition(
+                        self._config,
+                        scope_states,
+                        evaluation_time=eval_time,
+                        partition_key=pk,
+                    )
+                    if not decision.is_triggered():
+                        continue
+                    trigger_key = build_trigger_key(
+                        self._config, scope_states, partition_key=pk
+                    )
+                    if tx.find_run_by_trigger_key(pipeline, trigger_key) is not None:
+                        continue
+                    pending_run = self._construct_pending_run(
+                        scope_states, partition_key=pk
+                    )
+                    inserted = tx.insert_logical_run(pipeline, trigger_key, pending_run)
+                    newly_pending.append((inserted, trigger_key))
+
+            for created_run, t_key in newly_pending:
+                try:
+                    trigger_result = self._invoke_trigger_adapter(
+                        created_run, trigger_key=t_key
+                    )
+                    with self._storage.transaction(pipeline) as tx:
+                        updated = tx.update_run_status(
+                            pipeline, created_run.run_id, RUN_STATUS_TRIGGERED
+                        )
+                    final_run = updated or created_run
+                    reconciled.append(final_run)
+                    results.append(
+                        StartupRecoveryRecord(
+                            status=RECOVERY_STATUS_RECOVERED,
+                            recovery_kind=RECOVERY_KIND_MISSING_RUN,
+                            trigger_key=t_key,
+                            run_id=final_run.run_id,
+                            trigger_result=trigger_result,
+                        )
+                    )
+                except Exception as exc:
+                    results.append(
+                        StartupRecoveryRecord(
+                            status=RECOVERY_STATUS_FAILED,
+                            recovery_kind=RECOVERY_KIND_MISSING_RUN,
+                            trigger_key=t_key,
+                            run_id=created_run.run_id,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
+                    logger.error(
+                        "Startup recovery failed for missing run (pipeline=%s, run_id=%s): %s",
+                        pipeline,
+                        created_run.run_id,
+                        exc,
+                    )
+                    if raise_on_error:
+                        self._startup_recovery_results = results
+                        self._run_registry.reload()
+                        self._sync_partition_states_from_storage()
+                        raise
+
+        self._sync_partition_states_from_storage()
+        self._run_registry.reload()
+        self._startup_recovery_results = results
+        return reconciled
+
+    def _construct_pending_run(
+        self,
+        scope_states: Dict[str, DatasetState],
+        *,
+        partition_key: Optional[str] = None,
+    ) -> LogicalRun:
+        trigger_versions = {
+            name: (scope_states[name].version or "MISSING")
+            for name in sorted(self._config.required_datasets)
+            if name in scope_states
+        }
+        return LogicalRun(
+            run_id=uuid.uuid4().hex[:12],
+            pipeline_name=self._config.pipeline_name,
+            triggered_at=datetime.now(tz=timezone.utc).isoformat(),
+            trigger_versions=trigger_versions,
+            status=RUN_STATUS_PENDING,
+            partition_key=partition_key,
+        )
+
     def process(self, event: DatasetEvent) -> ProcessResult:
         """Process one dataset event and return a ``ProcessResult``.
 
@@ -546,6 +780,11 @@ class Orchestrator:
                     f"Future event timestamp rejected for dataset '{event.dataset_name}' "
                     f"(event_time={event_dt.isoformat()} > evaluation_time={eval_time.isoformat()})."
                 )
+
+        if self._storage.supports_transactions:
+            return self._process_transactional(
+                event, t_start=t_start, eval_time=eval_time
+            )
 
         state_key: PartitionStateKey = (event.dataset_name, event.partition_key)
         existing = self._partition_states.get(state_key)
@@ -720,25 +959,13 @@ class Orchestrator:
             status=RUN_STATUS_PENDING,
             partition_key=event.partition_key,
         )
-        # End measurement boundary immediately before first invocation of trigger_pipeline()
+        # End measurement boundary immediately before first invocation of trigger adapter
         latency_ms = (
             (time.perf_counter() - t_start) * 1000.0
             if t_start is not None
             else None
         )
-        if new_run.partition_key is None:
-            trigger_result = trigger_pipeline(
-                self._config.pipeline_name,
-                new_run.run_id,
-                new_run.trigger_versions,
-            )
-        else:
-            trigger_result = trigger_pipeline(
-                self._config.pipeline_name,
-                new_run.run_id,
-                new_run.trigger_versions,
-                partition_key=new_run.partition_key,
-            )
+        trigger_result = self._invoke_trigger_adapter(new_run, trigger_key=trigger_key)
         updated_run = self._run_registry.update_run_status(
             new_run.run_id, RUN_STATUS_TRIGGERED
         )
@@ -748,6 +975,166 @@ class Orchestrator:
             version=event.version,
             decision=decision,
             logical_run=updated_run or new_run,
+            run_was_new=run_was_new,
+            pipeline_trigger_result=trigger_result,
+            processing_latency_ms=latency_ms,
+            is_recovery=is_recovery,
+        )
+
+    def _process_transactional(
+        self,
+        event: DatasetEvent,
+        *,
+        t_start: float,
+        eval_time: Optional[datetime],
+    ) -> ProcessResult:
+        """Execute classification, atomic state + PENDING run commit, then external trigger."""
+        pipeline = self._config.pipeline_name
+        state_key: PartitionStateKey = (event.dataset_name, event.partition_key)
+
+        action_kind: str = ""
+        run_obj: Optional[LogicalRun] = None
+        decision: Optional[PipelineDecision] = None
+        resolved_trigger_key: Optional[str] = None
+        run_was_new = False
+        is_recovery = False
+
+        with self._storage.transaction(pipeline) as tx:
+            db_states = tx.load_partitioned_state(
+                pipeline,
+                None if self._config.is_partitioned else self._config.required_datasets,
+            )
+            existing = db_states.get(state_key)
+            classification = classify_event_against_state(event, existing)
+
+            if classification == OUTCOME_STALE_EVENT:
+                action_kind = OUTCOME_STALE_EVENT
+            elif classification == OUTCOME_DUPLICATE_EVENT:
+                scope_states = self._build_scoped_states(db_states, event.partition_key)
+                decision = evaluate_condition(
+                    self._config,
+                    scope_states,
+                    evaluation_time=eval_time,
+                    partition_key=event.partition_key,
+                )
+                if decision.is_triggered():
+                    trigger_key = build_trigger_key(
+                        self._config, scope_states, partition_key=event.partition_key
+                    )
+                    resolved_trigger_key = trigger_key
+                    existing_run = tx.find_run_by_trigger_key(pipeline, trigger_key)
+                    if existing_run is None:
+                        pending = self._construct_pending_run(
+                            scope_states, partition_key=event.partition_key
+                        )
+                        run_obj = tx.insert_logical_run(pipeline, trigger_key, pending)
+                        action_kind = "DISPATCH"
+                        run_was_new = True
+                        is_recovery = True
+                    elif existing_run.status == RUN_STATUS_PENDING:
+                        run_obj = existing_run
+                        action_kind = "DISPATCH"
+                        run_was_new = False
+                        is_recovery = True
+                    else:
+                        action_kind = OUTCOME_DUPLICATE_EVENT
+                else:
+                    action_kind = OUTCOME_DUPLICATE_EVENT
+            else:
+                new_state = DatasetState(
+                    dataset_name=event.dataset_name,
+                    status=STATUS_READY,
+                    version=event.version,
+                    last_updated=event.timestamp,
+                    accepted_sequence=event.sequence,
+                    last_event_id=event.event_id if event.event_id else None,
+                    partition_key=event.partition_key,
+                )
+                tx.upsert_dataset_state(pipeline, new_state)
+                db_states[state_key] = new_state
+
+                scope_states = self._build_scoped_states(db_states, event.partition_key)
+                decision = evaluate_condition(
+                    self._config,
+                    scope_states,
+                    evaluation_time=eval_time,
+                    partition_key=event.partition_key,
+                )
+                if decision.is_blocked():
+                    action_kind = OUTCOME_BLOCKED
+                else:
+                    trigger_key = build_trigger_key(
+                        self._config, scope_states, partition_key=event.partition_key
+                    )
+                    resolved_trigger_key = trigger_key
+                    existing_run = tx.find_run_by_trigger_key(pipeline, trigger_key)
+                    if existing_run is None:
+                        pending = self._construct_pending_run(
+                            scope_states, partition_key=event.partition_key
+                        )
+                        run_obj = tx.insert_logical_run(pipeline, trigger_key, pending)
+                        action_kind = "DISPATCH"
+                        run_was_new = True
+                        is_recovery = False
+                    elif existing_run.status == RUN_STATUS_PENDING:
+                        run_obj = existing_run
+                        action_kind = "DISPATCH"
+                        run_was_new = False
+                        is_recovery = True
+                    else:
+                        run_obj = existing_run
+                        action_kind = "ALREADY_TRIGGERED"
+
+        # DB transaction has committed (or performed zero writes) and lock is released.
+        self._sync_partition_states_from_storage()
+        self._run_registry.reload()
+
+        if action_kind in (OUTCOME_STALE_EVENT, OUTCOME_DUPLICATE_EVENT):
+            latency_ms = (time.perf_counter() - t_start) * 1000.0
+            return self._early_exit(action_kind, event, latency_ms=latency_ms)
+
+        if action_kind == OUTCOME_BLOCKED:
+            latency_ms = (time.perf_counter() - t_start) * 1000.0
+            return ProcessResult(
+                outcome=OUTCOME_BLOCKED,
+                dataset_name=event.dataset_name,
+                version=event.version,
+                decision=decision,
+                logical_run=None,
+                run_was_new=False,
+                processing_latency_ms=latency_ms,
+                is_recovery=False,
+            )
+
+        if action_kind == "ALREADY_TRIGGERED":
+            latency_ms = (time.perf_counter() - t_start) * 1000.0
+            return ProcessResult(
+                outcome=OUTCOME_TRIGGERED,
+                dataset_name=event.dataset_name,
+                version=event.version,
+                decision=decision,
+                logical_run=run_obj,
+                run_was_new=False,
+                processing_latency_ms=latency_ms,
+                is_recovery=False,
+            )
+
+        assert action_kind == "DISPATCH" and run_obj is not None
+        latency_ms = (time.perf_counter() - t_start) * 1000.0
+        trigger_result = self._invoke_trigger_adapter(
+            run_obj, trigger_key=resolved_trigger_key
+        )
+        with self._storage.transaction(pipeline) as tx:
+            updated_run = tx.update_run_status(
+                pipeline, run_obj.run_id, RUN_STATUS_TRIGGERED
+            )
+        self._run_registry.reload()
+        return ProcessResult(
+            outcome=OUTCOME_TRIGGERED,
+            dataset_name=event.dataset_name,
+            version=event.version,
+            decision=decision,
+            logical_run=updated_run or run_obj,
             run_was_new=run_was_new,
             pipeline_trigger_result=trigger_result,
             processing_latency_ms=latency_ms,

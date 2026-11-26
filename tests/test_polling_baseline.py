@@ -513,5 +513,26 @@ class TestPollingEventOrderingParity(unittest.TestCase):
                 self.assertEqual(cmp.polling.final_states["ds_a"].accepted_sequence, 2)
 
 
+    def test_polling_processing_latency_includes_run_persistence_write(self) -> None:
+        import time
+
+        class SlowRunStorage(InMemoryStorage):
+            def save_runs(self, pipeline_name, runs, index) -> None:
+                time.sleep(0.01)
+                super().save_runs(pipeline_name, runs, index)
+
+        pb = PollingBaseline(self.config, polling_interval=10.0, storage=SlowRunStorage())
+        rec = pb.poll(
+            10.0,
+            [
+                make_timed_event(1.0, "ds_a", "v1", sequence=1),
+                make_timed_event(2.0, "ds_b", "v1", sequence=1),
+            ],
+        )
+        self.assertIsNotNone(rec)
+        self.assertIsNotNone(rec.processing_latency_ms)
+        self.assertGreaterEqual(rec.processing_latency_ms, 8.0)
+
+
 if __name__ == "__main__":
     unittest.main()

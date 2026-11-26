@@ -36,11 +36,12 @@ from typing import Dict, List, Optional
 from src.models.logical_run import LogicalRun, RUN_STATUS_PENDING, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PipelineConfig
 from src.models.dataset_state import DatasetState, validate_partition_key
-from src.engine.storage import StorageBackend, JsonFileStorage, RunRegistryError
-
-
-class DuplicateRunConflictError(RunRegistryError, ValueError):
-    """Raised when create_run is called for an existing trigger_key with conflicting metadata."""
+from src.engine.storage import (
+    DuplicateRunConflictError,
+    RunRegistryError,
+    StorageBackend,
+    JsonFileStorage,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +273,10 @@ class RunRegistry:
     # ------------------------------------------------------------------
     # Persistence helpers
     # ------------------------------------------------------------------
+
+    def reload(self) -> None:
+        """Refresh in-memory runs and trigger index from the backing storage."""
+        self._load()
 
     def _load(self) -> None:
         """Load runs from storage."""

@@ -17,13 +17,14 @@ Design Principles:
 """
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, ContextManager, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from src.models.dataset_state import DatasetState, STATUS_MISSING
 from src.models.logical_run import LogicalRun
@@ -47,6 +48,69 @@ class RunRegistryError(StorageError):
     """Raised when run registry data cannot be read from or written to storage."""
 
 
+class DuplicateRunConflictError(RunRegistryError, ValueError):
+    """Raised when create/insert is attempted for an existing trigger_key with conflicting metadata."""
+
+
+class StorageTransaction(ABC):
+    """Transactional unit of work spanning dataset-state and logical-run persistence."""
+
+    @abstractmethod
+    def load_partitioned_state(
+        self,
+        pipeline_name: str,
+        required_datasets: Optional[Iterable[str]] = None,
+    ) -> Dict[PartitionStateKey, DatasetState]:
+        """Read authoritative dataset states inside the open transaction."""
+        ...
+
+    @abstractmethod
+    def upsert_dataset_state(
+        self,
+        pipeline_name: str,
+        state: DatasetState,
+    ) -> None:
+        """Persist a single accepted dataset-partition state inside the transaction."""
+        ...
+
+    @abstractmethod
+    def find_run_by_trigger_key(
+        self,
+        pipeline_name: str,
+        trigger_key: str,
+    ) -> Optional[LogicalRun]:
+        """Lookup an existing logical run inside the transaction."""
+        ...
+
+    @abstractmethod
+    def find_pending_runs(
+        self,
+        pipeline_name: str,
+    ) -> List[LogicalRun]:
+        """Return ordered PENDING runs for ``pipeline_name`` inside the transaction."""
+        ...
+
+    @abstractmethod
+    def insert_logical_run(
+        self,
+        pipeline_name: str,
+        trigger_key: str,
+        run: LogicalRun,
+    ) -> LogicalRun:
+        """Insert a new logical run or return identical existing run idempotently."""
+        ...
+
+    @abstractmethod
+    def update_run_status(
+        self,
+        pipeline_name: str,
+        run_id: str,
+        status: str,
+    ) -> Optional[LogicalRun]:
+        """Transition a persisted logical run status inside the transaction."""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # Storage Interface
 # ---------------------------------------------------------------------------
@@ -65,6 +129,17 @@ class StorageBackend(ABC):
     def is_durable(self) -> bool:
         """Return True if storage survives process termination, False for ephemeral."""
         ...
+
+    @property
+    def supports_transactions(self) -> bool:
+        """Return True when this backend provides atomic multi-record DB transactions."""
+        return False
+
+    def transaction(self, pipeline_name: str) -> ContextManager[StorageTransaction]:
+        """Open a scoped transactional context for backends supporting ACID guarantees."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement atomic DB transactions."
+        )
 
     # --- Dataset State Operations ---
 

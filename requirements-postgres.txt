@@ -1,0 +1,4 @@
+# Optional dependency for the DEAI-05 PostgreSQL storage adapter.
+# Core prototype execution (JsonFileStorage / InMemoryStorage) requires stdlib only.
+psycopg[binary]>=3.2,<4.0
+
