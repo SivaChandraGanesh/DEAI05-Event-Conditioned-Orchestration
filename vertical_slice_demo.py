@@ -61,6 +61,7 @@ from src.engine.orchestrator import (
     RECOVERY_KIND_PENDING_RUN,
     RECOVERY_STATUS_RECOVERED,
 )
+from src.engine.storage import atomic_replace_with_retry
 from src.models.dataset_event import DatasetEvent
 from src.models.logical_run import RUN_STATUS_PENDING, RUN_STATUS_TRIGGERED
 from src.models.pipeline_config import PARTITION_MODE_SAME_PARTITION, PipelineConfig
@@ -206,7 +207,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
+        atomic_replace_with_retry(tmp_name, path)
     except Exception:
         try:
             os.unlink(tmp_name)

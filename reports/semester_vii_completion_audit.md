@@ -1,7 +1,7 @@
 # DEAI-05 Semester VII (CP1) Completion Audit & Gate Readiness Report
 
-- **Audit Date:** `2026-11-26` (UTC)
-- **Repository Branch / Base Commit:** `feature/vertical-slice` (HEAD `953e7ed`, uncommitted Tasks 9–13 preserved)
+- **Audit Date:** `2026-11-27` (UTC; updated for Task 14 Windows atomic-persistence reliability fix)
+- **Repository Branch / Base Commit:** `feature/vertical-slice` (HEAD `3ec3d6e`, Task 14 changes uncommitted for review)
 - **Governing Specification:** KL University DEAI-05 Official Charter (25 November 2026, Page 5, Semester VII / CP1 Objectives O1–O2)
 - **Authoritative Principle:** Actual source code, database schemas, container telemetry, and executed tests supersede earlier prose claims.
 
@@ -88,8 +88,9 @@
 ## 4. Action Items Before Final External Evaluation
 
 ### Mandatory Student / Team Items Remaining (Technical vs External)
-- **Technical CP1 engineering scope complete on `feature/vertical-slice`** (all unit, rule-language, freshness, partition, benchmark, Postgres live, Airflow live, vertical-slice, and source-reproduction tests pass).
-- **Clean branch hygiene:** Stage and commit verified Tasks 9–13 changes via explicit team review once ready.
+- **Technical CP1 engineering scope complete on `feature/vertical-slice`** (`448 passed, 181 subtests passed, 0 failed, 0 skipped` verified across two consecutive full-suite runs with live PostgreSQL `16.16` and Apache Airflow `2.10.5` after Task 14's Windows `atomic_replace_with_retry()` persistence fix in `src/engine/storage.py` and `vertical_slice_demo.py`).
+- **Historical O2 Benchmark Validity:** `reports/benchmark_results.json` and `reports/o2_tradeoff_report.md` (`2026-11-26`) remain valid and unregenerated because bounded transient lock retries execute only on Windows `[WinError 5]` / `[WinError 32]` contention and do not alter logical KPIs, evaluation counts, write counts, byte footprints, or uncontended fast-path behavior.
+- **Clean branch hygiene:** Stage and commit verified Task 14 changes via explicit team review once ready.
 
 ### Required External Supervisor & Rater Actions
 1. **Review & Sign Off on CP1 Boundary (`Gate 1 / Gate 2`):** Confirm in writing whether simulated `make_event()` (`AC-1`) + live `PostgreSQL 16.16` + `Apache Airflow 2.10.5` vertical slice satisfies CP1 with Apache Kafka, generalized runtime dispatch (`ANY`/`AT_LEAST`/`OR`/`NOT`), `NT-5`, and React/FastAPI scheduled for Semester VIII (CP2).

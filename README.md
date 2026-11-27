@@ -184,9 +184,9 @@ The complete test suite runs via standard Python tooling:
 ```powershell
 python -m pytest -v
 ```
-**Verified Results (November 26, 2026 — Offline + Live PostgreSQL 16.16 + Live Apache Airflow 2.10.5):**
-- **Top-Level Tests Passed:** **441** (spanning atomic persistence, event ordering, crash recovery, oracle parity, rule lexer/parser/$K_3$ evaluator/runtime guardrails, freshness windows, same-partition isolation, PostgreSQL unit + 5 live integration concurrency tests, Airflow REST unit + 3 live integration tests, 5-scenario vertical-slice demo tests, upstream `#34534`/`2.10.5` source-reproduction tests, and O2 benchmark/latency tests)
-- **Parametric Subtests Passed:** **173**
+**Verified Results (November 27, 2026 — Offline + Live PostgreSQL 16.16 + Live Apache Airflow 2.10.5):**
+- **Top-Level Tests Passed:** **448** (spanning atomic persistence & Windows transient lock retry, event ordering, crash recovery, oracle parity, rule lexer/parser/$K_3$ evaluator/runtime guardrails, freshness windows, same-partition isolation, PostgreSQL unit + 5 live integration concurrency tests, Airflow REST unit + 3 live integration tests, 5-scenario vertical-slice demo tests, upstream `#34534`/`2.10.5` source-reproduction tests, and O2 benchmark/latency tests)
+- **Parametric Subtests Passed:** **181**
 - **Failures:** **0**
 - **Skipped:** **0** (with `DEAI05_POSTGRES_DSN` and `DEAI05_AIRFLOW_URL` configured for the live suites; `9` live DB/Airflow/container tests skip cleanly when offline services are not configured)
 
