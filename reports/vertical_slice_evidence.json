@@ -1,0 +1,1202 @@
+{
+  "schema_version": "deai05.vertical_slice.v1",
+  "namespace": "vs_20261126T142851Z_f2a88b",
+  "started_utc": "2026-11-26T14:28:54.413755+00:00",
+  "completed_utc": "2026-11-26T14:29:27.062654+00:00",
+  "environment": {
+    "repo_base_config": {
+      "path": "config\\movie_analytics.json",
+      "pipeline_name": "movie_analytics",
+      "required_datasets": [
+        "ratings",
+        "users",
+        "watch_history"
+      ],
+      "trigger_condition": "ALL"
+    },
+    "postgres": {
+      "dsn_sanitized": "postgresql://<redacted>@127.0.0.1:5433/deai05_test",
+      "version": "PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit"
+    },
+    "airflow": {
+      "url_sanitized": "http://127.0.0.1:8081",
+      "target_version": "2.10.5",
+      "api_version": "v1",
+      "metadatabase_status": "healthy",
+      "scheduler_status": "healthy",
+      "dag_id": "deai05_movie_analytics_demo",
+      "is_paused": false,
+      "is_active": true,
+      "has_import_errors": false
+    },
+    "docker_stats": [
+      {
+        "container": "airflow-airflow-webserver-1",
+        "cpu": "8.08%",
+        "memory": "929MiB / 7.58GiB"
+      },
+      {
+        "container": "airflow-airflow-scheduler-1",
+        "cpu": "11.39%",
+        "memory": "360.4MiB / 7.58GiB"
+      },
+      {
+        "container": "airflow-airflow-postgres-1",
+        "cpu": "13.77%",
+        "memory": "58.33MiB / 7.58GiB"
+      },
+      {
+        "container": "deai05-pg-test",
+        "cpu": "0.00%",
+        "memory": "34.96MiB / 7.58GiB"
+      }
+    ]
+  },
+  "scope_notes": {
+    "ingestion_mode": "In-process deterministic event simulator (src/adapters/event_simulator.py); Apache Kafka is NOT integrated in this vertical slice.",
+    "execution_mode": "Real PostgreSQL transactional persistence + real Apache Airflow 2.10.5 REST API v1 + real LocalExecutor DAG execution.",
+    "dispatch_guarantee": "At-least-once HTTP dispatch reconciled deterministically via dag_run_id = logical_run.run_id and conf verification; TRIGGERED marks Airflow acceptance, whereas downstream DAG state ('success') confirms execution.",
+    "generalized_rules": "Uses Semester VII ALL-equivalent condition_rule syntax; ANY/AT_LEAST/OR/NOT runtime dispatch, FastAPI monitoring API, and React UI remain unimplemented."
+  },
+  "scenarios": {
+    "A_dependency_controlled_execution": {
+      "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_a_dependency",
+      "condition_rule": "ALL(ratings, users, watch_history)",
+      "required_datasets": [
+        "ratings",
+        "users",
+        "watch_history"
+      ],
+      "steps": [
+        {
+          "step": "A.1 deliver users=v1",
+          "event": {
+            "dataset_name": "users",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:28:54.905546+00:00",
+            "event_id": "ade96f51d882b6c8"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 171.385,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users, watch_history)",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "ratings",
+              "watch_history"
+            ],
+            "missing_datasets": [
+              "ratings",
+              "watch_history"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['users'], FALSE=[], UNKNOWN=['ratings', 'watch_history']."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "ratings",
+              "watch_history"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "A.2 deliver watch_history=v1",
+          "event": {
+            "dataset_name": "watch_history",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:28:55.135092+00:00",
+            "event_id": "6f68107742b0fb65"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 169.344,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users, watch_history)",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "users",
+              "watch_history"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "ratings"
+            ],
+            "missing_datasets": [
+              "ratings"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['users', 'watch_history'], FALSE=[], UNKNOWN=['ratings']."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "ratings"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "A.3 deliver ratings=v1",
+          "event": {
+            "dataset_name": "ratings",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:28:55.346725+00:00",
+            "event_id": "0e19646d6e795516"
+          },
+          "outcome": "TRIGGERED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 134.4,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users, watch_history)",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users",
+              "watch_history"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users', 'watch_history'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": {
+            "verdict": "TRIGGERED",
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null
+          },
+          "logical_run": {
+            "run_id": "41383ac9e988",
+            "status": "TRIGGERED",
+            "run_was_new": true,
+            "partition_key": null,
+            "trigger_versions": {
+              "ratings": "v1",
+              "users": "v1",
+              "watch_history": "v1"
+            }
+          },
+          "pipeline_trigger_result": "AIRFLOW_DAG_RUN_TRIGGERED:dag_id=deai05_movie_analytics_demo:dag_run_id=41383ac9e988:state=queued"
+        }
+      ],
+      "postgres": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_a_dependency",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:28:55.346725+00:00",
+            "last_event_id": "0e19646d6e795516"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:28:54.905546+00:00",
+            "last_event_id": "ade96f51d882b6c8"
+          },
+          {
+            "dataset_name": "watch_history",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:28:55.135092+00:00",
+            "last_event_id": "6f68107742b0fb65"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "41383ac9e988",
+            "trigger_key": "e78893b12f704b61a2af37c8591a2f98a2733502bb67348d89387e90ce899a7d",
+            "status": "TRIGGERED",
+            "is_partitioned": false,
+            "partition_key": null,
+            "trigger_versions": {
+              "users": "v1",
+              "ratings": "v1",
+              "watch_history": "v1"
+            },
+            "triggered_at": "2026-11-26T14:28:55.390131+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "airflow": {
+        "dag_id": "deai05_movie_analytics_demo",
+        "dag_run_id": "41383ac9e988",
+        "state": "success",
+        "conf": {
+          "dataset_versions": {
+            "ratings": "v1",
+            "users": "v1",
+            "watch_history": "v1"
+          },
+          "logical_run_id": "41383ac9e988",
+          "partition_key": null,
+          "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_a_dependency",
+          "trigger_key": "e78893b12f704b61a2af37c8591a2f98a2733502bb67348d89387e90ce899a7d"
+        },
+        "start_date": "2026-11-26T14:28:56.882899+00:00",
+        "end_date": "2026-11-26T14:29:01.074830+00:00",
+        "task_instances": [
+          {
+            "task_id": "materialize_execution_evidence",
+            "state": "success",
+            "duration_seconds": 0.805695,
+            "try_number": 1
+          },
+          {
+            "task_id": "validate_trigger_payload",
+            "state": "success",
+            "duration_seconds": 0.661016,
+            "try_number": 1
+          }
+        ]
+      }
+    },
+    "B_duplicate_and_replay_protection": {
+      "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_b_replay",
+      "condition_rule": "ratings AND users",
+      "steps": [
+        {
+          "step": "B.1 deliver ratings=v2 (seq=2)",
+          "event": {
+            "dataset_name": "ratings",
+            "version": "v2",
+            "sequence": 2,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:02.004926+00:00",
+            "event_id": "a960d28b49087736"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 148.553,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "ratings"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "users"
+            ],
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['ratings'], FALSE=[], UNKNOWN=['users']."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "B.2 deliver users=v2 (seq=2)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v2",
+            "sequence": 2,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:02.004926+00:00",
+            "event_id": "29960a96fd4b411f"
+          },
+          "outcome": "TRIGGERED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 192.661,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": {
+            "verdict": "TRIGGERED",
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null
+          },
+          "logical_run": {
+            "run_id": "c352a64ecce8",
+            "status": "TRIGGERED",
+            "run_was_new": true,
+            "partition_key": null,
+            "trigger_versions": {
+              "ratings": "v2",
+              "users": "v2"
+            }
+          },
+          "pipeline_trigger_result": "AIRFLOW_DAG_RUN_TRIGGERED:dag_id=deai05_movie_analytics_demo:dag_run_id=c352a64ecce8:state=queued"
+        },
+        {
+          "step": "B.3 redeliver users=v2 (seq=2, duplicate)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v2",
+            "sequence": 2,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:02.004926+00:00",
+            "event_id": "29960a96fd4b411f"
+          },
+          "outcome": "DUPLICATE_EVENT",
+          "ordering_decision": "DUPLICATE_EVENT",
+          "processing_latency_ms": 176.825,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": null,
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "B.4 older users=v1 (seq=1, stale)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:02.004926+00:00",
+            "event_id": "dcc57a72b4320604"
+          },
+          "outcome": "STALE_EVENT",
+          "ordering_decision": "STALE_EVENT",
+          "processing_latency_ms": 155.739,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": null,
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "B.5 conflicting equal seq users=v999 (seq=2, stale)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v999",
+            "sequence": 2,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:02.004926+00:00",
+            "event_id": "a195dc6db43a5952"
+          },
+          "outcome": "STALE_EVENT",
+          "ordering_decision": "STALE_EVENT",
+          "processing_latency_ms": 146.221,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": null,
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        }
+      ],
+      "duplicate_run_count": 0,
+      "postgres": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_b_replay",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v2",
+            "accepted_sequence": 2,
+            "last_updated": "2026-11-26T14:29:02.004926+00:00",
+            "last_event_id": "a960d28b49087736"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v2",
+            "accepted_sequence": 2,
+            "last_updated": "2026-11-26T14:29:02.004926+00:00",
+            "last_event_id": "29960a96fd4b411f"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "c352a64ecce8",
+            "trigger_key": "1d2b2fa46f2a5b62f5afa430dee781f43183c4a716f3f5e54eb733dc9b64cfd8",
+            "status": "TRIGGERED",
+            "is_partitioned": false,
+            "partition_key": null,
+            "trigger_versions": {
+              "users": "v2",
+              "ratings": "v2"
+            },
+            "triggered_at": "2026-11-26T14:29:02.252900+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "airflow": {
+        "dag_id": "deai05_movie_analytics_demo",
+        "dag_run_id": "c352a64ecce8",
+        "state": "success",
+        "conf": {
+          "dataset_versions": {
+            "ratings": "v2",
+            "users": "v2"
+          },
+          "logical_run_id": "c352a64ecce8",
+          "partition_key": null,
+          "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_b_replay",
+          "trigger_key": "1d2b2fa46f2a5b62f5afa430dee781f43183c4a716f3f5e54eb733dc9b64cfd8"
+        },
+        "start_date": "2026-11-26T14:29:03.874754+00:00",
+        "end_date": "2026-11-26T14:29:08.456538+00:00",
+        "task_instances": [
+          {
+            "task_id": "materialize_execution_evidence",
+            "state": "success",
+            "duration_seconds": 0.561314,
+            "try_number": 1
+          },
+          {
+            "task_id": "validate_trigger_payload",
+            "state": "success",
+            "duration_seconds": 0.681087,
+            "try_number": 1
+          }
+        ]
+      }
+    },
+    "C_partition_isolation": {
+      "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_c_partition",
+      "partition_mode": "SAME_PARTITION",
+      "condition_rule": "ALL(ratings, users)",
+      "steps": [
+        {
+          "step": "C.1 ratings=v1 partition=2026-11-26",
+          "event": {
+            "dataset_name": "ratings",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": "2026-11-26",
+            "timestamp": "2026-11-26T14:29:09.248433+00:00",
+            "event_id": "dab95dc6d5d3eec6"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 130.778,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users)",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "ratings"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "users"
+            ],
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-26",
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['ratings'], FALSE=[], UNKNOWN=['users']."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-26"
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "C.2 users=v1 partition=2026-11-25 (cross-partition must remain BLOCKED)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": "2026-11-25",
+            "timestamp": "2026-11-26T14:29:09.248433+00:00",
+            "event_id": "8e891cd1dfe1cc9b"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 141.304,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users)",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "ratings"
+            ],
+            "missing_datasets": [
+              "ratings"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-25",
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['users'], FALSE=[], UNKNOWN=['ratings']."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "ratings"
+            ],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-25"
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "C.3 users=v1 partition=2026-11-26 (completes 2026-11-26)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": "2026-11-26",
+            "timestamp": "2026-11-26T14:29:09.248996+00:00",
+            "event_id": "075540f2155613b7"
+          },
+          "outcome": "TRIGGERED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 146.551,
+          "rule_evaluation": {
+            "rule": "ALL(ratings, users)",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-26",
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": {
+            "verdict": "TRIGGERED",
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": null,
+            "partition_key": "2026-11-26"
+          },
+          "logical_run": {
+            "run_id": "7153c735db33",
+            "status": "TRIGGERED",
+            "run_was_new": true,
+            "partition_key": "2026-11-26",
+            "trigger_versions": {
+              "ratings": "v1",
+              "users": "v1"
+            }
+          },
+          "pipeline_trigger_result": "AIRFLOW_DAG_RUN_TRIGGERED:dag_id=deai05_movie_analytics_demo:dag_run_id=7153c735db33:state=queued"
+        }
+      ],
+      "postgres": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_c_partition",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": true,
+            "partition_key": "2026-11-26",
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:09.248433+00:00",
+            "last_event_id": "dab95dc6d5d3eec6"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": true,
+            "partition_key": "2026-11-25",
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:09.248433+00:00",
+            "last_event_id": "8e891cd1dfe1cc9b"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": true,
+            "partition_key": "2026-11-26",
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:09.248996+00:00",
+            "last_event_id": "075540f2155613b7"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "7153c735db33",
+            "trigger_key": "a0b8c484b2e9b0044763844a79f169774502e1f41fd29acbdece3e519319f27a",
+            "status": "TRIGGERED",
+            "is_partitioned": true,
+            "partition_key": "2026-11-26",
+            "trigger_versions": {
+              "users": "v1",
+              "ratings": "v1"
+            },
+            "triggered_at": "2026-11-26T14:29:09.645073+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "airflow": {
+        "dag_id": "deai05_movie_analytics_demo",
+        "dag_run_id": "7153c735db33",
+        "state": "success",
+        "conf": {
+          "dataset_versions": {
+            "ratings": "v1",
+            "users": "v1"
+          },
+          "logical_run_id": "7153c735db33",
+          "partition_key": "2026-11-26",
+          "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_c_partition",
+          "trigger_key": "a0b8c484b2e9b0044763844a79f169774502e1f41fd29acbdece3e519319f27a"
+        },
+        "start_date": "2026-11-26T14:29:11.161974+00:00",
+        "end_date": "2026-11-26T14:29:13.995951+00:00",
+        "task_instances": [
+          {
+            "task_id": "materialize_execution_evidence",
+            "state": "success",
+            "duration_seconds": 0.62954,
+            "try_number": 1
+          },
+          {
+            "task_id": "validate_trigger_payload",
+            "state": "success",
+            "duration_seconds": 0.552694,
+            "try_number": 1
+          }
+        ]
+      }
+    },
+    "D_freshness_windows": {
+      "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_d_freshness",
+      "condition_rule": "ratings AND users",
+      "freshness_windows_seconds": {
+        "ratings": 60.0,
+        "users": 60.0
+      },
+      "reference_evaluation_time": "2026-11-26T14:29:15+00:00",
+      "steps": [
+        {
+          "step": "D.1 expired ratings=v1 (age=120s > 60s window)",
+          "event": {
+            "dataset_name": "ratings",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:27:15+00:00",
+            "event_id": "d64e7798ca663b99"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 204.35,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "ratings",
+              "users"
+            ],
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [
+              "ratings"
+            ],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=[], FALSE=[], UNKNOWN=['ratings', 'users'] (expired=['ratings'], future=[])."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [
+              "users"
+            ],
+            "expired_datasets": [
+              "ratings"
+            ],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "D.2 fresh users=v1 (age=10s <= 60s window; blocked by expired ratings)",
+          "event": {
+            "dataset_name": "users",
+            "version": "v1",
+            "sequence": 1,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:05+00:00",
+            "event_id": "10fa1ffc03df8ca5"
+          },
+          "outcome": "BLOCKED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 165.525,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "UNKNOWN",
+            "true_datasets": [
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [
+              "ratings"
+            ],
+            "missing_datasets": [],
+            "expired_datasets": [
+              "ratings"
+            ],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['users'], FALSE=[], UNKNOWN=['ratings'] (expired=['ratings'], future=[])."
+          },
+          "decision": {
+            "verdict": "BLOCKED",
+            "missing_datasets": [],
+            "expired_datasets": [
+              "ratings"
+            ],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null
+          },
+          "logical_run": null,
+          "pipeline_trigger_result": null
+        },
+        {
+          "step": "D.3 fresh ratings=v2 (age=5s <= 60s window; satisfies rule)",
+          "event": {
+            "dataset_name": "ratings",
+            "version": "v2",
+            "sequence": 2,
+            "partition_key": null,
+            "timestamp": "2026-11-26T14:29:10+00:00",
+            "event_id": "e46019576dd58741"
+          },
+          "outcome": "TRIGGERED",
+          "ordering_decision": "ACCEPTED",
+          "processing_latency_ms": 140.897,
+          "rule_evaluation": {
+            "rule": "ratings AND users",
+            "truth_value": "TRUE",
+            "true_datasets": [
+              "ratings",
+              "users"
+            ],
+            "false_datasets": [],
+            "unknown_datasets": [],
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null,
+            "diagnostic_summary": "Evaluated to TRUE: TRUE=['ratings', 'users'], FALSE=[], UNKNOWN=[]."
+          },
+          "decision": {
+            "verdict": "TRIGGERED",
+            "missing_datasets": [],
+            "expired_datasets": [],
+            "future_datasets": [],
+            "evaluation_time": "2026-11-26T14:29:15+00:00",
+            "partition_key": null
+          },
+          "logical_run": {
+            "run_id": "a638cc852b49",
+            "status": "TRIGGERED",
+            "run_was_new": true,
+            "partition_key": null,
+            "trigger_versions": {
+              "ratings": "v2",
+              "users": "v1"
+            }
+          },
+          "pipeline_trigger_result": "AIRFLOW_DAG_RUN_TRIGGERED:dag_id=deai05_movie_analytics_demo:dag_run_id=a638cc852b49:state=queued"
+        }
+      ],
+      "postgres": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_d_freshness",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v2",
+            "accepted_sequence": 2,
+            "last_updated": "2026-11-26T14:29:10+00:00",
+            "last_event_id": "e46019576dd58741"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:05+00:00",
+            "last_event_id": "10fa1ffc03df8ca5"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "a638cc852b49",
+            "trigger_key": "ad873dedebc1be80ff38a757db18772e0d856b0d9ed6d13b44c77a1515bc4c90",
+            "status": "TRIGGERED",
+            "is_partitioned": false,
+            "partition_key": null,
+            "trigger_versions": {
+              "users": "v1",
+              "ratings": "v2"
+            },
+            "triggered_at": "2026-11-26T14:29:16.505859+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "airflow": {
+        "dag_id": "deai05_movie_analytics_demo",
+        "dag_run_id": "a638cc852b49",
+        "state": "success",
+        "conf": {
+          "dataset_versions": {
+            "ratings": "v2",
+            "users": "v1"
+          },
+          "logical_run_id": "a638cc852b49",
+          "partition_key": null,
+          "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_d_freshness",
+          "trigger_key": "ad873dedebc1be80ff38a757db18772e0d856b0d9ed6d13b44c77a1515bc4c90"
+        },
+        "start_date": "2026-11-26T14:29:17.210327+00:00",
+        "end_date": "2026-11-26T14:29:20.423554+00:00",
+        "task_instances": [
+          {
+            "task_id": "materialize_execution_evidence",
+            "state": "success",
+            "duration_seconds": 0.579022,
+            "try_number": 1
+          },
+          {
+            "task_id": "validate_trigger_payload",
+            "state": "success",
+            "duration_seconds": 0.636508,
+            "try_number": 1
+          }
+        ]
+      }
+    },
+    "E_crash_recovery": {
+      "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_e_recovery",
+      "condition_rule": "ALL(ratings, users)",
+      "initial_step": {
+        "step": "E.1 deliver ratings=v1",
+        "event": {
+          "dataset_name": "ratings",
+          "version": "v1",
+          "sequence": 1,
+          "partition_key": null,
+          "timestamp": "2026-11-26T14:29:22.298538+00:00",
+          "event_id": "49c1228cf0502fa9"
+        },
+        "outcome": "BLOCKED",
+        "ordering_decision": "ACCEPTED",
+        "processing_latency_ms": 162.464,
+        "rule_evaluation": {
+          "rule": "ALL(ratings, users)",
+          "truth_value": "UNKNOWN",
+          "true_datasets": [
+            "ratings"
+          ],
+          "false_datasets": [],
+          "unknown_datasets": [
+            "users"
+          ],
+          "missing_datasets": [
+            "users"
+          ],
+          "expired_datasets": [],
+          "future_datasets": [],
+          "evaluation_time": null,
+          "partition_key": null,
+          "diagnostic_summary": "Evaluated to UNKNOWN: TRUE=['ratings'], FALSE=[], UNKNOWN=['users']."
+        },
+        "decision": {
+          "verdict": "BLOCKED",
+          "missing_datasets": [
+            "users"
+          ],
+          "expired_datasets": [],
+          "future_datasets": [],
+          "evaluation_time": null,
+          "partition_key": null
+        },
+        "logical_run": null,
+        "pipeline_trigger_result": null
+      },
+      "injected_outage_event": {
+        "dataset_name": "users",
+        "version": "v1",
+        "sequence": 1,
+        "event_id": "4b8b7bccf0cf8fa6",
+        "dispatch_exception": "AirflowUnavailableError: Injected temporary Airflow outage for Scenario E"
+      },
+      "postgres_before_recovery": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_e_recovery",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:22.298538+00:00",
+            "last_event_id": "49c1228cf0502fa9"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:22.298538+00:00",
+            "last_event_id": "4b8b7bccf0cf8fa6"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "fbbb806d8070",
+            "trigger_key": "68639307775e44458be9161fb1edf1d5638c7ded71158130dadb53943d7ffe38",
+            "status": "PENDING",
+            "is_partitioned": false,
+            "partition_key": null,
+            "trigger_versions": {
+              "users": "v1",
+              "ratings": "v1"
+            },
+            "triggered_at": "2026-11-26T14:29:22.950619+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "startup_recovery_records": [
+        {
+          "status": "RECOVERED",
+          "recovery_kind": "PENDING_RUN",
+          "trigger_key": "68639307775e44458be9161fb1edf1d5638c7ded71158130dadb53943d7ffe38",
+          "run_id": "fbbb806d8070",
+          "trigger_result": "AIRFLOW_DAG_RUN_TRIGGERED:dag_id=deai05_movie_analytics_demo:dag_run_id=fbbb806d8070:state=queued",
+          "error": null
+        }
+      ],
+      "post_recovery_replay_outcome": "DUPLICATE_EVENT",
+      "postgres_after_recovery": {
+        "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_e_recovery",
+        "dataset_states": [
+          {
+            "dataset_name": "ratings",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:22.298538+00:00",
+            "last_event_id": "49c1228cf0502fa9"
+          },
+          {
+            "dataset_name": "users",
+            "is_partitioned": false,
+            "partition_key": null,
+            "status": "READY",
+            "version": "v1",
+            "accepted_sequence": 1,
+            "last_updated": "2026-11-26T14:29:22.298538+00:00",
+            "last_event_id": "4b8b7bccf0cf8fa6"
+          }
+        ],
+        "logical_runs": [
+          {
+            "run_id": "fbbb806d8070",
+            "trigger_key": "68639307775e44458be9161fb1edf1d5638c7ded71158130dadb53943d7ffe38",
+            "status": "TRIGGERED",
+            "is_partitioned": false,
+            "partition_key": null,
+            "trigger_versions": {
+              "users": "v1",
+              "ratings": "v1"
+            },
+            "triggered_at": "2026-11-26T14:29:22.950619+00:00"
+          }
+        ],
+        "logical_run_count": 1
+      },
+      "airflow": {
+        "dag_id": "deai05_movie_analytics_demo",
+        "dag_run_id": "fbbb806d8070",
+        "state": "success",
+        "conf": {
+          "dataset_versions": {
+            "ratings": "v1",
+            "users": "v1"
+          },
+          "logical_run_id": "fbbb806d8070",
+          "partition_key": null,
+          "pipeline_name": "vs_20261126T142851Z_f2a88b_scen_e_recovery",
+          "trigger_key": "68639307775e44458be9161fb1edf1d5638c7ded71158130dadb53943d7ffe38"
+        },
+        "start_date": "2026-11-26T14:29:24.041810+00:00",
+        "end_date": "2026-11-26T14:29:26.574891+00:00",
+        "task_instances": [
+          {
+            "task_id": "materialize_execution_evidence",
+            "state": "success",
+            "duration_seconds": 0.609038,
+            "try_number": 1
+          },
+          {
+            "task_id": "validate_trigger_payload",
+            "state": "success",
+            "duration_seconds": 0.604304,
+            "try_number": 1
+          }
+        ]
+      }
+    }
+  }
+}

@@ -15,7 +15,7 @@
 | **Logical Processors** | `16` cores | `os.cpu_count()` |
 | **Architecture** | `AMD64` | `platform.machine()` |
 | **Total Physical RAM** | `15.65 GB` (16803053568 bytes) | `kernel32.GlobalMemoryStatusEx` (`ullTotalPhys`) |
-| **Available RAM** | `3.33 GB` | `kernel32.GlobalMemoryStatusEx` (`ullAvailPhys`) |
+| **Available RAM** | `2.44 GB` | `kernel32.GlobalMemoryStatusEx` (`ullAvailPhys`) |
 
 ---
 

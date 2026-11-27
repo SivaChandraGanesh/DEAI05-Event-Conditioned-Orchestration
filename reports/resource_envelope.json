@@ -12,7 +12,7 @@
   "cpu_nominal_mhz": 2611,
   "total_ram_bytes": 16803053568,
   "total_ram_gb": 15.65,
-  "available_ram_gb": 3.33,
+  "available_ram_gb": 2.44,
   "perf_counter_implementation": "QueryPerformanceCounter()",
   "perf_counter_resolution_ns": 100.0,
   "perf_counter_monotonic": true,

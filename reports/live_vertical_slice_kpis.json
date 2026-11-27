@@ -1,0 +1,105 @@
+{
+  "schema_version": "deai05.live_kpi.v1",
+  "namespace": "vs_20261126T144629Z_75e339",
+  "pipeline_name": "vs_20261126T144629Z_75e339_live_kpi",
+  "measured_utc": "2026-11-26T14:49:52.183053+00:00",
+  "warmup_count": 3,
+  "measured_count": 30,
+  "percentile_method": "linear_interpolation (numpy.percentile method='linear')",
+  "scope_disclaimer": "Measured using in-process make_event() simulator + live Docker PostgreSQL 16.16 + live Apache Airflow 2.10.5 REST API/LocalExecutor (poll interval 0.5s). Does NOT include Apache Kafka.",
+  "postgres": {
+    "dsn_sanitized": "postgresql://<redacted>@127.0.0.1:5433/deai05_test",
+    "version": "PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "verified_triggered_rows": 33,
+    "relation_sizes_bytes": {
+      "deai_dataset_states": 73728,
+      "deai_logical_runs": 106496,
+      "deai_pipeline_scopes": 65536
+    }
+  },
+  "airflow": {
+    "url_sanitized": "http://127.0.0.1:8081",
+    "target_version": "2.10.5",
+    "api_version": "v1",
+    "metadatabase_status": "healthy",
+    "scheduler_status": "healthy",
+    "dag_id": "deai05_movie_analytics_demo",
+    "is_paused": false,
+    "is_active": true,
+    "has_import_errors": false
+  },
+  "postgres_blocked_processing_latency_ms": {
+    "count": 30,
+    "min": 126.06939999386668,
+    "max": 205.08220000192523,
+    "mean": 156.94903334175856,
+    "stdev": 19.06933332695318,
+    "p50": 155.9694499883335,
+    "p95": 192.63698004069735,
+    "p99": 202.35704101389274
+  },
+  "postgres_trigger_processing_latency_ms": {
+    "count": 30,
+    "min": 132.61079997755587,
+    "max": 210.0739000015892,
+    "mean": 164.60240999391922,
+    "stdev": 20.40136535091936,
+    "p50": 166.58339998684824,
+    "p95": 194.88146499497816,
+    "p99": 205.98133299965411
+  },
+  "airflow_acceptance_latency_ms": {
+    "count": 30,
+    "min": 453.8041999912821,
+    "max": 1675.1412999583408,
+    "mean": 530.275053329145,
+    "stdev": 218.05229143788182,
+    "p50": 486.96574999485165,
+    "p95": 568.1924499687739,
+    "p99": 1354.1698509600255
+  },
+  "airflow_e2e_completion_latency_ms": {
+    "count": 30,
+    "min": 4153.146099997684,
+    "max": 6886.738599976525,
+    "mean": 5225.801936665084,
+    "stdev": 604.9058665749678,
+    "p50": 4954.07300000079,
+    "p95": 6581.065994990058,
+    "p99": 6810.5605879746145
+  },
+  "docker_resource_envelope": {
+    "airflow-airflow-webserver-1": {
+      "baseline_mem": "1.073GiB / 7.58GiB",
+      "baseline_mem_mib": 1098.752,
+      "peak_mem": "1.569GiB / 7.58GiB",
+      "peak_mem_mib": 1606.656,
+      "peak_cpu": "0.24%",
+      "peak_cpu_pct": 0.24
+    },
+    "airflow-airflow-scheduler-1": {
+      "baseline_mem": "366.9MiB / 7.58GiB",
+      "baseline_mem_mib": 366.9,
+      "peak_mem": "480MiB / 7.58GiB",
+      "peak_mem_mib": 480.0,
+      "peak_cpu": "100.78%",
+      "peak_cpu_pct": 100.78
+    },
+    "airflow-airflow-postgres-1": {
+      "baseline_mem": "59.55MiB / 7.58GiB",
+      "baseline_mem_mib": 59.55,
+      "peak_mem": "61.49MiB / 7.58GiB",
+      "peak_mem_mib": 61.49,
+      "peak_cpu": "7.82%",
+      "peak_cpu_pct": 7.82
+    },
+    "deai05-pg-test": {
+      "baseline_mem": "35.16MiB / 7.58GiB",
+      "baseline_mem_mib": 35.16,
+      "peak_mem": "35.51MiB / 7.58GiB",
+      "peak_mem_mib": 35.51,
+      "peak_cpu": "1.11%",
+      "peak_cpu_pct": 1.11
+    }
+  }
+}

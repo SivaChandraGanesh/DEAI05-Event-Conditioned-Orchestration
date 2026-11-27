@@ -6,3 +6,5 @@ venv/
 .env
 state/*.json
 logs/
+docker/airflow/.env
+docker/airflow/logs/

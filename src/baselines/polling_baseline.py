@@ -386,17 +386,9 @@ class PollingBaseline:
             name: self._states[name].version or ""
             for name in self._config.required_datasets
         }
-        poll_latency_ms = (time.perf_counter() - t_poll_start) * 1000.0
-        record = TriggerRecord(
-            timestamp=current_time,
-            pipeline_name=self._config.pipeline_name,
-            trigger_versions=versions,
-            trigger_key=trigger_key,
-            processing_latency_ms=poll_latency_ms,
-        )
-        self._triggers.append(record)
 
-        # Persist logical run if storage is provided
+        # Persist logical run BEFORE stopping the latency timer so disk run-write I/O
+        # is fairly included identically to Orchestrator._create_and_trigger_run().
         if self._storage is not None:
             run = LogicalRun(
                 run_id=uuid.uuid4().hex[:12],
@@ -409,6 +401,16 @@ class PollingBaseline:
             existing_runs.append(run)
             existing_idx[trigger_key] = run.run_id
             self._storage.save_runs(self._config.pipeline_name, existing_runs, existing_idx)
+
+        poll_latency_ms = (time.perf_counter() - t_poll_start) * 1000.0
+        record = TriggerRecord(
+            timestamp=current_time,
+            pipeline_name=self._config.pipeline_name,
+            trigger_versions=versions,
+            trigger_key=trigger_key,
+            processing_latency_ms=poll_latency_ms,
+        )
+        self._triggers.append(record)
 
         return record
 
