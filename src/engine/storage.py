@@ -24,7 +24,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, ContextManager, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+import time
+from typing import Any, ContextManager, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, Union
 
 from src.models.dataset_state import DatasetState, STATUS_MISSING
 from src.models.logical_run import LogicalRun
@@ -227,12 +228,50 @@ class StorageBackend(ABC):
 
 
 # ---------------------------------------------------------------------------
-# Helper
+# Helpers
 # ---------------------------------------------------------------------------
+
+_TRANSIENT_WINDOWS_ERRNOS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_DEFAULT_REPLACE_RETRY_DELAYS_S: Tuple[float, ...] = (
+    0.002,
+    0.005,
+    0.01,
+    0.02,
+    0.04,
+    0.06,
+    0.08,
+    0.1,
+)
+
 
 def _utc_now() -> str:
     """Return the current UTC time as an ISO-8601 string."""
     return datetime.now(tz=timezone.utc).isoformat()
+
+
+def _is_transient_replace_error(exc: OSError) -> bool:
+    """Return True for transient Windows file-lock errors during atomic replace."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror in _TRANSIENT_WINDOWS_ERRNOS:
+        return True
+    return os.name == "nt" and isinstance(exc, PermissionError) and winerror is None
+
+
+def atomic_replace_with_retry(
+    src_path: Union[str, Path],
+    dst_path: Union[str, Path],
+    *,
+    retry_delays: Sequence[float] = _DEFAULT_REPLACE_RETRY_DELAYS_S,
+) -> None:
+    """Atomically replace ``dst_path`` with ``src_path``, retrying transient Windows locks."""
+    for delay in (*retry_delays, None):
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except OSError as exc:
+            if delay is None or not _is_transient_replace_error(exc):
+                raise
+            time.sleep(delay)
 
 
 # ---------------------------------------------------------------------------
@@ -396,20 +435,17 @@ class JsonFileStorage(StorageBackend):
                 )
         self._write_state_records(pipeline_name, list(states.values()))
 
-    def _write_state_records(
+    def _atomic_write_json(
         self,
-        pipeline_name: str,
-        records: List[DatasetState],
+        target_path: Path,
+        payload: Dict[str, Any],
+        *,
+        temp_prefix: str,
+        error_cls: Type[StorageError],
+        error_label: str,
     ) -> None:
+        """Serialize JSON and atomically replace ``target_path`` via fsynced temp file."""
         self._state_dir.mkdir(parents=True, exist_ok=True)
-        state_file = self._state_file_path(pipeline_name)
-
-        payload = {
-            "pipeline_name": pipeline_name,
-            "saved_at": _utc_now(),
-            "datasets": [ds.to_dict() for ds in records],
-        }
-
         serialized = json.dumps(payload, indent=2, ensure_ascii=False)
         tmp_path: Optional[Path] = None
 
@@ -418,7 +454,7 @@ class JsonFileStorage(StorageBackend):
                 mode="w",
                 encoding="utf-8",
                 dir=self._state_dir,
-                prefix=f".{pipeline_name}_state_",
+                prefix=temp_prefix,
                 suffix=".tmp",
                 delete=False,
             ) as tmp_file:
@@ -427,17 +463,35 @@ class JsonFileStorage(StorageBackend):
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
 
-            os.replace(tmp_path, state_file)
+            atomic_replace_with_retry(tmp_path, target_path)
         except OSError as exc:
             if tmp_path is not None and tmp_path.exists():
                 try:
                     tmp_path.unlink()
                 except OSError:
                     pass
-            raise StateStoreError(
-                f"Cannot write state file '{state_file}': {exc}"
+            raise error_cls(
+                f"Cannot write {error_label} '{target_path}': {exc}"
             ) from exc
 
+    def _write_state_records(
+        self,
+        pipeline_name: str,
+        records: List[DatasetState],
+    ) -> None:
+        state_file = self._state_file_path(pipeline_name)
+        payload = {
+            "pipeline_name": pipeline_name,
+            "saved_at": _utc_now(),
+            "datasets": [ds.to_dict() for ds in records],
+        }
+        self._atomic_write_json(
+            state_file,
+            payload,
+            temp_prefix=f".{pipeline_name}_state_",
+            error_cls=StateStoreError,
+            error_label="state file",
+        )
         self._stats["state_writes"] += 1
 
     def save_state(
@@ -490,9 +544,7 @@ class JsonFileStorage(StorageBackend):
         runs: List[LogicalRun],
         index: Dict[str, str],
     ) -> None:
-        self._state_dir.mkdir(parents=True, exist_ok=True)
         runs_file = self._runs_file_path(pipeline_name)
-
         key_for_run: Dict[str, str] = {v: k for k, v in index.items()}
         payload = {
             "pipeline_name": pipeline_name,
@@ -502,35 +554,13 @@ class JsonFileStorage(StorageBackend):
                 for run in runs
             ],
         }
-
-        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
-        tmp_path: Optional[Path] = None
-
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self._state_dir,
-                prefix=f".{pipeline_name}_runs_",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(serialized)
-                tmp_file.flush()
-                os.fsync(tmp_file.fileno())
-
-            os.replace(tmp_path, runs_file)
-        except OSError as exc:
-            if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise RunRegistryError(
-                f"Cannot write run registry '{runs_file}': {exc}"
-            ) from exc
-
+        self._atomic_write_json(
+            runs_file,
+            payload,
+            temp_prefix=f".{pipeline_name}_runs_",
+            error_cls=RunRegistryError,
+            error_label="run registry",
+        )
         self._stats["run_writes"] += 1
 
 
